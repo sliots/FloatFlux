@@ -1,0 +1,32 @@
+{
+    "version": "1.0.0",
+    "description": "Lossless audio compressor for 32-bit float and integer PCM (WavPack alternative)",
+    "homepage": "https://github.com/sliots/FloatFlux",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/sliots/FloatFlux/releases/download/v1.0.0/floatflux-1.0.0-win64.zip",
+            "hash": "bc148c7d0a9a1fa6bf5df0282367f1cd56a430713a7891d36975e3477bc0049e"
+        },
+        "32bit": {
+            "url": "https://github.com/sliots/FloatFlux/releases/download/v1.0.0/floatflux-1.0.0-win32.zip",
+            "hash": "d937075e313dc0e0061f050d9f55577b7ff855924c476ea09392890819fc6ea5"
+        }
+    },
+    "bin": "ffx.exe",
+    "notes": "foobar2000 component: download foo_input_ffx-1.0.0.fb2k-component from https://github.com/sliots/FloatFlux/releases/tag/v1.0.0",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/sliots/FloatFlux/releases/download/v$version/floatflux-$version-win64.zip"
+            },
+            "32bit": {
+                "url": "https://github.com/sliots/FloatFlux/releases/download/v$version/floatflux-$version-win32.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}
