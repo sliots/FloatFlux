@@ -127,6 +127,7 @@
     </ClCompile>
     <ClCompile Include="..\core\ffx_format.c" />
     <ClCompile Include="..\core\ffx_md5.c" />
+    <ClCompile Include="..\core\ffx_tags.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="stdafx.h" />
