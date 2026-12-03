@@ -1,20 +1,20 @@
 {
-    "version": "1.0.1",
+    "version": "2.0.0",
     "description": "Lossless audio compressor for 32-bit float and integer PCM (WavPack alternative)",
     "homepage": "https://github.com/sliots/FloatFlux",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/sliots/FloatFlux/releases/download/v1.0.1/floatflux-1.0.1-win64.zip",
-            "hash": "285ebc7c58581cb433fd42c31a23cc39ef42d9564158674e64bd24c4175d2003"
+            "url": "https://github.com/sliots/FloatFlux/releases/download/v2.0.0/floatflux-2.0.0-win64.zip",
+            "hash": "7b4c69848176e00c1f42ab866ff4f6a1b2a99da5a90e0f884a1e3d3efacf1c7e"
         },
         "32bit": {
-            "url": "https://github.com/sliots/FloatFlux/releases/download/v1.0.1/floatflux-1.0.1-win32.zip",
-            "hash": "ac4cb4a4c6f3ac410c5b296093ff4bcf3bc562e6544aaeba6fb47f0ac61af835"
+            "url": "https://github.com/sliots/FloatFlux/releases/download/v2.0.0/floatflux-2.0.0-win32.zip",
+            "hash": "7dd5a47c681b45a3d284ed23bc7a24f6df6aa16ffb91cfea7b91bad3deb3fda6"
         }
     },
     "bin": "ffx.exe",
-    "notes": "foobar2000 component: download foo_input_ffx-1.0.1.fb2k-component from https://github.com/sliots/FloatFlux/releases/tag/v1.0.1",
+    "notes": "foobar2000 component: download foo_input_ffx-2.0.0.fb2k-component from https://github.com/sliots/FloatFlux/releases/tag/v2.0.0",
     "checkver": "github",
     "autoupdate": {
         "architecture": {
