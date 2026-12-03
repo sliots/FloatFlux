@@ -122,7 +122,7 @@ FFX_API void ffx_write_header(uint8_t *out, const ffx_info *info, const uint8_t 
                       uint64_t seek_offset, uint64_t tail_offset, uint32_t tail_len);
 /* Canonical WAV header (<= 68 bytes) for `data_bytes` of PCM; returns its length.
  * Uses WAVE_FORMAT_EXTENSIBLE for > 2 channels, a channel mask or > 16-bit PCM. */
-FFX_API size_t ffx_wav_header(uint8_t out[68], const ffx_info *info, uint64_t data_bytes);
+FFX_API size_t ffx_wav_header(uint8_t *out /* >= 68 bytes */, const ffx_info *info, uint64_t data_bytes);
 /* Choose the codec frame length for a stream */
 FFX_API uint32_t ffx_default_frame_len(uint32_t sample_rate, int channels);
 
