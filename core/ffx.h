@@ -110,6 +110,28 @@ uint64_t ffx_decoder_stream_end(const ffx_decoder *d);
 /* Enable/disable frame CRC checks (on by default). */
 void ffx_decoder_set_crc_check(ffx_decoder *d, int enable);
 
+/* ---- Damaged files -------------------------------------------------------
+ * With concealment enabled, ffx_decoder_read() replaces every frame that is
+ * missing, truncated or fails its CRC with silence of the same length and keeps
+ * going, so the output always has the original length. Off by default: damaged
+ * frames make ffx_decoder_read() return FFX_ERR_CORRUPT. */
+void ffx_decoder_set_conceal(ffx_decoder *d, int enable);
+/* Frames and sample frames concealed so far (including frames reported lost by
+ * ffx_decoder_read_frame). */
+void ffx_decoder_damage(const ffx_decoder *d, uint64_t *frames, uint64_t *samples);
+/* 1 if the file has a seek table that is damaged (seeking falls back to a scan). */
+int ffx_decoder_seek_table_damaged(const ffx_decoder *d);
+/* Frame headers found damaged and rebuilt from the seek table (audio not affected). */
+uint64_t ffx_decoder_repaired_headers(const ffx_decoder *d);
+/* Raw access for parallel decoding: read the next compressed frame (header +
+ * payload) into buf; cap must be >= ffx_frame_max_bytes(info, info->frame_len).
+ * Returns 1 and sets *first_sample / *nframes; *len is the frame size, or 0 if the
+ * frame was lost (emit *nframes of silence). Returns 0 at the end of the stream,
+ * <0 on I/O error. Decode readable frames with ffx_decode_frame(); a frame that
+ * fails there is damaged as well. */
+int ffx_decoder_read_frame(ffx_decoder *d, uint8_t *buf, size_t cap, size_t *len,
+                           uint64_t *first_sample, uint32_t *nframes);
+
 const char *ffx_strerror(int err);
 
 #ifdef __cplusplus

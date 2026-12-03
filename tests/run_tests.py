@@ -203,5 +203,66 @@ r = run(["-q", "-t", os.path.join(WORK, "trunc.ffx")])
 print("ok   truncation detected" if r.returncode > 0 else f"FAIL truncation rc={r.returncode}")
 failures += 0 if r.returncode > 0 else 1
 
+# damaged files: lost frames become silence, the rest is decoded, length is kept
+def frame_offsets(blob):
+    seek = struct.unpack_from("<Q", blob, 48)[0]
+    cnt = struct.unpack_from("<I", blob, seek + 4)[0]
+    return seek, [struct.unpack_from("<Q", blob, seek + 8 + 8 * k)[0] for k in range(cnt)]
+
+
+src = os.path.join(WORK, "f32_sine_stereo.wav")
+orig = open(src, "rb").read()
+FL, ALIGN = 4096, 8
+hlen = len(orig) - N * ALIGN
+enc = os.path.join(WORK, "dmg.ffx")
+run(["-q", "-y", "--frame", str(FL), src, "-o", enc])
+good = open(enc, "rb").read()
+seek_off, offs = frame_offsets(good)
+
+
+def check_damage(label, blob, lost, pipe=False, want_rc=1):
+    global failures
+    path = os.path.join(WORK, "dmg_case.ffx")
+    out = os.path.join(WORK, "dmg_case.wav")
+    open(path, "wb").write(blob)
+    if pipe:
+        r = subprocess.run([FFX, "-q", "-d", "-", "-o", "-"], input=blob, capture_output=True)
+        dec = r.stdout
+    else:
+        r = run(["-q", "-y", "-d", path, "-o", out])
+        dec = open(out, "rb").read() if os.path.exists(out) else b""
+    ok = r.returncode == want_rc and len(dec) == len(orig)
+    for k in range(len(offs)):
+        a, b = hlen + k * FL * ALIGN, min(hlen + (k + 1) * FL * ALIGN, hlen + N * ALIGN)
+        want = bytes(b - a) if k in lost else orig[a:b]
+        if dec[a:b] != want:
+            ok = False
+    if dec[:hlen] != orig[:hlen]:
+        ok = False
+    t = run(["-q", "-t", path])
+    if t.returncode != 1 and blob != good:
+        ok = False
+    if not ok:
+        print(f"FAIL damage {label}: rc={r.returncode} len={len(dec)}/{len(orig)} {r.stderr.decode().strip()[:300]}")
+        failures += 1
+    else:
+        print(f"ok   damage {label}")
+
+
+def flip(blob, pos):
+    b = bytearray(blob); b[pos] ^= 0x55; return bytes(b)
+
+
+check_damage("payload (file)", flip(good, offs[3] + 100), {3})
+check_damage("payload (pipe)", flip(good, offs[3] + 100), {3}, pipe=True)
+check_damage("two frames (file)", flip(flip(good, offs[2] + 50), offs[5] + 70), {2, 5})
+check_damage("header, seek table used (file)", flip(good, offs[3]), set(), want_rc=0)
+check_damage("header, resync (pipe)", flip(good, offs[3]), {3}, pipe=True)
+check_damage("header + next frame (pipe)", flip(flip(good, offs[3] + 2), offs[4] + 200), {3, 4}, pipe=True)
+check_damage("seek table (file)", flip(good, seek_off + 12), set(), want_rc=0)
+check_damage("seek table + header (file)", flip(flip(good, seek_off + 12), offs[6] + 1), {6})
+check_damage("truncated (file)", good[:offs[5] + 30], {5, 6, 7})
+check_damage("truncated (pipe)", good[:offs[5] + 30], {5, 6, 7}, pipe=True)
+
 print(f"\n{len(cases)} cases, {failures} failures")
 sys.exit(1 if failures else 0)

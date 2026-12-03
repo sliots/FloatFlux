@@ -361,56 +361,76 @@ static int sio_seek(void *c, uint64_t p) { sio *s = (sio *)c; return fseeko(s->f
 
 typedef struct {
     const ffx_info *info;
-    uint8_t *in; size_t in_cap, in_len;
+    uint8_t *in; size_t in_len;
     int32_t *pcm; uint8_t *raw;
+    uint64_t first; uint32_t nf;
     long n;
     ffx_thread th;
 } dec_job;
 
 static void *dec_worker(void *p) {
     dec_job *j = (dec_job *)p;
-    j->n = ffx_decode_frame(j->info, j->in, j->in_len, j->pcm, j->info->frame_len);
-    if (j->n > 0) ffx_pack(j->info, j->pcm, j->raw, (size_t)j->n * j->info->channels);
+    size_t ns = (size_t)j->nf * j->info->channels;
+    j->n = j->in_len ? ffx_decode_frame(j->info, j->in, j->in_len, j->pcm, j->info->frame_len) : FFX_ERR_CORRUPT;
+    if (j->n != (long)j->nf) {             /* lost or damaged: conceal with silence */
+        if (j->n >= 0) j->n = FFX_ERR_CORRUPT;
+        memset(j->pcm, 0, ns * sizeof(int32_t));
+    }
+    ffx_pack(j->info, j->pcm, j->raw, ns);
     return NULL;
 }
 
-typedef struct {
-    FILE *f; const char *path; size_t cap; uint64_t *pos;
-    uint64_t nread, expect; int *end, *bad;
-} cbatch_reader;
-
-/* read up to T compressed frames */
-static int read_cbatch(cbatch_reader *r, dec_job *jobs, int T) {
+/* read up to T compressed frames; returns count, -1 on I/O error */
+static int read_cbatch(ffx_decoder *d, dec_job *jobs, int T, size_t cap, int *end) {
     int nj = 0;
-    while (nj < T && r->nread < r->expect && !*r->end) {
-        uint8_t *b = jobs[nj].in;
-        size_t got = fread(b, 1, FFX_FRAME_HEADER_SIZE, r->f);
-        uint32_t plen, nf;
-        if (got < FFX_FRAME_HEADER_SIZE || ffx_parse_frame_header(b, &plen, &nf)) {
-            *r->pos += got; *r->end = 1;
-            if (r->expect != UINT64_MAX) { err("%s: truncated or corrupt stream", r->path); *r->bad = 1; }
-            break;
-        }
-        if ((size_t)plen + FFX_FRAME_HEADER_SIZE > r->cap) { err("%s: corrupt frame header", r->path); *r->bad = 1; *r->end = 1; break; }
-        if (fread(b + FFX_FRAME_HEADER_SIZE, 1, plen, r->f) != plen) { err("%s: truncated file", r->path); *r->bad = 1; *r->end = 1; break; }
-        jobs[nj].in_len = plen + FFX_FRAME_HEADER_SIZE;
-        *r->pos += jobs[nj].in_len;
-        r->nread++;
+    while (nj < T && !*end) {
+        dec_job *j = &jobs[nj];
+        int r = ffx_decoder_read_frame(d, j->in, cap, &j->in_len, &j->first, &j->nf);
+        if (r < 0) return -1;
+        if (r == 0) { *end = 1; break; }
         nj++;
     }
-    if (r->nread >= r->expect) *r->end = 1;
     return nj;
 }
 
-static int skip_bytes(FILE *f, uint64_t n) {
-    if (!n) return 0;
-    if (is_seekable(f)) return fseeko(f, (int64_t)n, SEEK_CUR);
-    uint8_t tmp[65536];
-    while (n) { size_t k = n < sizeof tmp ? (size_t)n : sizeof tmp; if (fread(tmp, 1, k, f) != k) return -1; n -= k; }
-    return 0;
+/* damaged sample ranges, merged when adjacent */
+typedef struct { uint64_t *a; size_t n, cap; } ranges;
+static void ranges_add(ranges *r, uint64_t first, uint64_t len) {
+    if (r->n && r->a[2 * r->n - 2] + r->a[2 * r->n - 1] == first) { r->a[2 * r->n - 1] += len; return; }
+    if (r->n == r->cap) {
+        size_t c = r->cap ? r->cap * 2 : 16;
+        uint64_t *q = (uint64_t *)realloc(r->a, c * 2 * sizeof(uint64_t));
+        if (!q) return;
+        r->a = q; r->cap = c;
+    }
+    r->a[2 * r->n] = first; r->a[2 * r->n + 1] = len; r->n++;
 }
 
-/* mode: 0 = decode to file, 1 = test only */
+static void fmt_time(char *o, size_t on, uint64_t samples, uint32_t rate) {
+    uint64_t ms = (uint64_t)((double)samples * 1000.0 / rate + 0.5);
+    unsigned h = (unsigned)(ms / 3600000), m = (unsigned)(ms / 60000 % 60), s = (unsigned)(ms / 1000 % 60), f = (unsigned)(ms % 1000);
+    if (h) snprintf(o, on, "%u:%02u:%02u.%03u", h, m, s, f);
+    else snprintf(o, on, "%u:%02u.%03u", m, s, f);
+}
+
+static void report_damage(const char *path, const ranges *rg, const ffx_info *info) {
+    uint64_t tot = 0;
+    for (size_t k = 0; k < rg->n; k++) tot += rg->a[2 * k + 1];
+    fprintf(stderr, "%s: DAMAGED  %zu range%s, %.3f s replaced with silence\n", path, rg->n, rg->n == 1 ? "" : "s",
+            (double)tot / info->sample_rate);
+    for (size_t k = 0; k < rg->n && k < 50; k++) {
+        char a[32], b[32];
+        fmt_time(a, sizeof a, rg->a[2 * k], info->sample_rate);
+        fmt_time(b, sizeof b, rg->a[2 * k] + rg->a[2 * k + 1], info->sample_rate);
+        fprintf(stderr, "  %s - %s  (%.3f s, samples %llu-%llu)\n", a, b, (double)rg->a[2 * k + 1] / info->sample_rate,
+                (unsigned long long)rg->a[2 * k], (unsigned long long)(rg->a[2 * k] + rg->a[2 * k + 1] - 1));
+    }
+    if (rg->n > 50) fprintf(stderr, "  ... %zu more\n", rg->n - 50);
+}
+
+/* Decode (or test) one file. Damaged frames are replaced by silence and listed;
+ * the output keeps its full length. Exit status: 0 if the audio is bit-exact
+ * (decode) or the file is fully intact (test), 1 otherwise. */
 static int decode_file(const char *inpath, const char *outpath, int threads, int test, int force) {
     FILE *fi = open_in(inpath);
     if (!fi) { err("%s: %s", inpath, strerror(errno)); return 1; }
@@ -422,8 +442,9 @@ static int decode_file(const char *inpath, const char *outpath, int threads, int
     const ffx_info *info = ffx_decoder_info(d);
     uint32_t head_len; const uint8_t *head = ffx_decoder_head(d, &head_len);
     FILE *fo = NULL;
-    int rc = 1;
+    int rc = 1, keep = 0;
     dec_job *jobs = NULL;
+    ranges rg = {0};
     if (!test) {
         if (!strcmp(outpath, "-")) {
 #ifdef _WIN32
@@ -437,14 +458,13 @@ static int decode_file(const char *inpath, const char *outpath, int threads, int
         }
         if (head_len && write_all(fo, head, head_len)) { err("write error"); goto done; }
     }
-    uint64_t pos = ffx_header_size(head_len);
     int T = threads;
     jobs = (dec_job *)calloc((size_t)T * 2, sizeof(dec_job));
     if (!jobs) goto done;
     size_t cap = ffx_frame_max_bytes(info, info->frame_len);
     size_t fs = (size_t)info->frame_len * info->channels;
     for (int t = 0; t < 2 * T; t++) {
-        jobs[t].info = info; jobs[t].in_cap = cap;
+        jobs[t].info = info;
         jobs[t].in = (uint8_t *)malloc(cap);
         jobs[t].pcm = (int32_t *)malloc(fs * sizeof(int32_t));
         jobs[t].raw = (uint8_t *)malloc(fs * ffx_bytes_per_sample(info));
@@ -453,61 +473,73 @@ static int decode_file(const char *inpath, const char *outpath, int threads, int
     ffx_md5 md5; ffx_md5_init(&md5);
     uint64_t total = 0;
     double t0 = now_sec();
-    int end = 0, bad = 0;
-    cbatch_reader cr = { fi, inpath, cap, &pos, 0,
-        info->total_frames == UINT64_MAX ? UINT64_MAX : (info->total_frames + info->frame_len - 1) / info->frame_len, &end, &bad };
+    int end = 0, fatal = 0;
     int cur = 0, prev = -1, prev_nj = 0;
-    int nj = read_cbatch(&cr, jobs, T);
+    int nj = read_cbatch(d, jobs, T, cap, &end);
+    if (nj < 0) { err("%s: read error", inpath); goto done; }
     for (;;) {
         dec_job *B = jobs + (size_t)cur * T;
         if (nj && T > 1) for (int k = 0; k < nj; k++) if (ffx_thread_create(&B[k].th, dec_worker, &B[k])) { dec_worker(&B[k]); B[k].th = 0; }
         if (prev_nj) {   /* hash + write the previous batch while workers run */
             dec_job *P = jobs + (size_t)prev * T;
-            for (int k = 0; k < prev_nj && !bad; k++) {
-                if (P[k].n <= 0) { err("%s: corrupt frame at sample %llu (%s)", inpath, (unsigned long long)total, ffx_strerror((int)P[k].n)); bad = 1; break; }
-                size_t bytes_n = (size_t)P[k].n * info->channels * ffx_bytes_per_sample(info);
+            for (int k = 0; k < prev_nj && !fatal; k++) {
+                if (P[k].n < 0) ranges_add(&rg, P[k].first, P[k].nf);
+                size_t bytes_n = (size_t)P[k].nf * info->channels * ffx_bytes_per_sample(info);
                 ffx_md5_update(&md5, P[k].raw, bytes_n);
-                if (fo && write_all(fo, P[k].raw, bytes_n)) { err("write error"); bad = 1; break; }
-                total += (uint64_t)P[k].n;
+                if (fo && write_all(fo, P[k].raw, bytes_n)) { err("write error"); fatal = 1; break; }
+                total += P[k].nf;
             }
         }
-        int next = (end || bad || !nj) ? 0 : read_cbatch(&cr, jobs + (size_t)(cur ^ 1) * T, T);
+        int next = 0;
+        if (!end && !fatal && nj) {
+            next = read_cbatch(d, jobs + (size_t)(cur ^ 1) * T, T, cap, &end);
+            if (next < 0) { err("%s: read error", inpath); fatal = 1; next = 0; }
+        }
         if (nj) {
             if (T > 1) { for (int k = 0; k < nj; k++) if (B[k].th) ffx_thread_join(B[k].th); }
             else for (int k = 0; k < nj; k++) dec_worker(&B[k]);
         }
-        if (bad || !nj) break;
+        if (fatal || !nj) break;
         prev = cur; prev_nj = nj;
         cur ^= 1; nj = next;
     }
-    if (bad) goto done;
-    if (info->total_frames != UINT64_MAX && total != info->total_frames) { err("%s: length mismatch (%llu of %llu samples)", inpath, (unsigned long long)total, (unsigned long long)info->total_frames); goto done; }
-    /* restore trailing wrapper bytes */
-    if (fo) {
-        uint8_t *tail = NULL; uint32_t tl = 0;
-        if (io.seek) { if (ffx_decoder_read_tail(d, &tail, &tl)) { err("%s: cannot read trailer", inpath); goto done; } }
-        else {
-            uint64_t toff; ffx_decoder_tail_info(d, &toff, &tl);
-            if (tl) {
-                tail = (uint8_t *)malloc(tl);
-                if (!tail || toff < pos || skip_bytes(fi, toff - pos) || fread(tail, 1, tl, fi) != tl) { free(tail); err("%s: cannot read trailer", inpath); goto done; }
-            }
-        }
-        if (tl && write_all(fo, tail, tl)) { free(tail); err("write error"); goto done; }
-        free(tail);
+    if (fatal) goto done;
+    keep = 1;   /* from here on the output is complete (possibly with concealed gaps) */
+    int damaged = rg.n > 0;
+    if (info->total_frames != UINT64_MAX && total != info->total_frames) {
+        err("%s: length mismatch (%llu of %llu samples)", inpath, (unsigned long long)total, (unsigned long long)info->total_frames);
+        damaged = 1;
     }
+    /* restore trailing wrapper bytes */
+    uint8_t *tail = NULL; uint32_t tl = 0;
+    if (ffx_decoder_read_tail(d, &tail, &tl)) { err("%s: trailer missing or unreadable (file truncated?)", inpath); damaged = 1; tail = NULL; tl = 0; }
+    if (fo && tl && write_all(fo, tail, tl)) { free(tail); err("write error"); keep = 0; goto done; }
+    free(tail);
+    uint64_t fixed = ffx_decoder_repaired_headers(d);
+    int idx_bad = ffx_decoder_seek_table_damaged(d) || fixed;
     uint8_t dig[16];
     ffx_md5_final(&md5, dig);
     double dt = now_sec() - t0;
-    if (info->md5_valid && memcmp(dig, info->md5, 16)) { err("%s: MD5 MISMATCH", inpath); goto done; }
-    if (test) msg("%s: OK%s  (%.1fx realtime)\n", inpath, info->md5_valid ? " (MD5 verified)" : "", dt > 0 ? (double)total / info->sample_rate / dt : 0.0);
-    else msg("%s -> %s  OK%s  (%.1fx realtime)\n", inpath, outpath, info->md5_valid ? " (MD5 verified)" : "", dt > 0 ? (double)total / info->sample_rate / dt : 0.0);
-    rc = 0;
+    int md5_ok = info->md5_valid && !memcmp(dig, info->md5, 16);
+    double speed = dt > 0 ? (double)total / info->sample_rate / dt : 0.0;
+    if (rg.n) report_damage(inpath, &rg, info);
+    if (ffx_decoder_seek_table_damaged(d)) msg("%s: warning: seek table damaged (audio not affected; seeking is slower)\n", inpath);
+    if (fixed) msg("%s: warning: %llu frame header%s damaged and repaired from the seek table (audio not affected)\n", inpath, (unsigned long long)fixed, fixed == 1 ? "" : "s");
+    if (info->md5_valid && !md5_ok && !rg.n) { err("%s: MD5 MISMATCH", inpath); damaged = 1; }
+    if (!damaged && !idx_bad) {
+        if (test) msg("%s: OK%s  (%.1fx realtime)\n", inpath, md5_ok ? " (MD5 verified)" : "", speed);
+        else msg("%s -> %s  OK%s  (%.1fx realtime)\n", inpath, outpath, md5_ok ? " (MD5 verified)" : "", speed);
+    } else if (!test) {
+        msg("%s -> %s  %s\n", inpath, outpath, md5_ok ? "audio OK (MD5 verified)" : "written with damaged parts replaced by silence");
+    }
+    rc = test ? (damaged || idx_bad || (info->md5_valid && !md5_ok)) : !(md5_ok || (!info->md5_valid && !damaged));
 done:
-    if (fo && fo != stdout) { if (fclose(fo) && !rc) { err("write error"); rc = 1; } if (rc) remove(outpath); }
-    else if (fo) fflush(fo);
+    if (fo && fo != stdout) {
+        if (fclose(fo) && keep) { err("write error"); keep = 0; rc = 1; }
+        if (!keep) remove(outpath);
+    } else if (fo) fflush(fo);
     for (int t = 0; jobs && t < 2 * T; t++) { free(jobs[t].in); free(jobs[t].pcm); free(jobs[t].raw); }
-    free(jobs);
+    free(jobs); free(rg.a);
     ffx_decoder_close(d);
     if (fi != stdin) fclose(fi);
     return rc;

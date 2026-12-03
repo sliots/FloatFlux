@@ -53,6 +53,7 @@ public:
 
     void open(service_ptr_t<file> p_filehint, const char *p_path, t_input_open_reason p_reason, abort_callback &p_abort) {
         m_file = p_filehint;
+        m_path = p_path;
         input_open_file_helper(m_file, p_path, p_reason, p_abort);
         m_bridge.m_file = m_file;
         open_decoder(p_abort);
@@ -96,8 +97,10 @@ public:
     t_filestats get_file_stats(abort_callback &p_abort) { return m_file->get_stats(p_abort); }
 
     void decode_initialize(unsigned p_flags, abort_callback &p_abort) {
-        (void)p_flags;
         m_bridge.m_abort = &p_abort;
+        // Playback conceals damaged frames with silence and keeps going; the
+        // integrity verifier gets an error instead.
+        m_conceal = (p_flags & input_flag_testing_integrity) == 0;
         if (m_file->can_seek()) {
             int r = ffx_decoder_seek(m_dec, 0);
             check(r);
@@ -106,6 +109,8 @@ public:
             m_file->reopen(p_abort);
             open_decoder(p_abort);
         }
+        ffx_decoder_set_conceal(m_dec, m_conceal ? 1 : 0);
+        ffx_decoder_damage(m_dec, &m_damaged, nullptr);
         const ffx_info *i = ffx_decoder_info(m_dec);
         m_chan_config = i->channel_mask ? audio_chunk::g_channel_config_from_wfx(i->channel_mask)
                                         : audio_chunk::g_guess_channel_config(i->channels);
@@ -116,9 +121,11 @@ public:
         const ffx_info *i = ffx_decoder_info(m_dec);
         const uint32_t block = 4096;
         m_pcm.resize((size_t)block * i->channels);
+        const uint64_t pos = ffx_decoder_tell(m_dec);
         long n = ffx_decoder_read(m_dec, m_pcm.data(), block);
         check(n);
         if (n <= 0) return false;
+        report_damage(pos, i->sample_rate);
         const size_t samples = (size_t)n * i->channels;
         if (i->sample_type == FFX_TYPE_FLOAT) {
             // the int32 buffer holds native IEEE-754 bit patterns
@@ -139,6 +146,7 @@ public:
         const ffx_info *i = ffx_decoder_info(m_dec);
         uint64_t target = audio_math::time_to_samples(p_seconds, i->sample_rate);
         check(ffx_decoder_seek(m_dec, target));
+        report_damage(target, i->sample_rate);
     }
 
     bool decode_can_seek() { return m_file->can_seek(); }
@@ -190,6 +198,17 @@ private:
         }
     }
 
+    // log newly concealed frames to the console (once per damaged frame)
+    void report_damage(uint64_t pos, uint32_t rate) {
+        uint64_t frames = 0;
+        ffx_decoder_damage(m_dec, &frames, nullptr);
+        if (frames == m_damaged) return;
+        m_damaged = frames;
+        FB2K_console_formatter() << kComponentName << ": damaged audio replaced with silence near "
+                                 << pfc::format_time_ex(audio_math::samples_to_time(pos, rate), 3) << " in \""
+                                 << file_path_display(m_path.c_str()) << "\"";
+    }
+
     void check(long r) {
         m_bridge.rethrow_pending();
         if (r < 0) {
@@ -199,6 +218,9 @@ private:
     }
 
     service_ptr_t<file> m_file;
+    pfc::string8 m_path;
+    bool m_conceal = true;
+    uint64_t m_damaged = 0;
     ffx_file_bridge m_bridge;
     ffx_decoder *m_dec = nullptr;
     unsigned m_chan_config = 0;

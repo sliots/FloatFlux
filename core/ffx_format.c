@@ -160,6 +160,12 @@ void ffx_write_seek_table(uint8_t *o, const uint64_t *offsets, uint32_t count) {
 }
 
 /* ---- decoder ------------------------------------------------------------ */
+/* Damage handling: frame k of a finished stream always holds samples
+ * [k*frame_len, min((k+1)*frame_len, total)), so a frame that cannot be read or
+ * fails its CRC is replaced by silence of exactly that length. Frame positions
+ * come from the CRC-protected seek table when it is available (exact), otherwise
+ * frames are read sequentially; after a damaged header the reader scans for the
+ * next frame whose payload CRC matches and estimates how many frames were lost. */
 struct ffx_decoder {
     ffx_io io;
     ffx_info info;
@@ -167,38 +173,75 @@ struct ffx_decoder {
     uint64_t seek_offset, tail_offset; uint32_t tail_len;
     uint64_t data_start;
     uint64_t *seek; uint32_t nseek;
-    uint64_t file_pos;            /* current io position */
+    int seek_damaged;             /* seek table present but unusable */
+    uint64_t file_pos;            /* logical stream position (after pending bytes) */
+    uint8_t *pend; size_t pend_len, pend_pos;   /* bytes pushed back by resync */
     uint8_t *buf; size_t buf_cap; /* compressed frame */
     int32_t *pcm;                 /* decoded frame */
     uint32_t pcm_frames, pcm_pos;
-    uint64_t frame_index;         /* index of the frame held in pcm (or next to load) */
+    uint64_t nframes;             /* codec frames in the stream, UINT64_MAX if unknown */
+    uint64_t frame_index;         /* index of the next frame to load */
+    uint64_t skip_until;          /* frames below this index were lost in a resync */
     uint64_t pos;                 /* sample frame position of next output */
-    int eof, crc_check;
+    uint64_t dmg_frames, dmg_samples, repaired;
+    int eof, crc_check, conceal;
 };
+
+static void drop_pending(ffx_decoder *d) { free(d->pend); d->pend = NULL; d->pend_len = d->pend_pos = 0; }
+
+/* read up to n bytes (pending bytes first); returns bytes, 0 at EOF, (size_t)-1 on error */
+static size_t io_read_some(ffx_decoder *d, uint8_t *p, size_t n) {
+    if (d->pend_pos < d->pend_len) {
+        size_t k = d->pend_len - d->pend_pos;
+        if (k > n) k = n;
+        memcpy(p, d->pend + d->pend_pos, k);
+        d->pend_pos += k;
+        if (d->pend_pos == d->pend_len) drop_pending(d);
+        d->file_pos += k;
+        return k;
+    }
+    size_t r = d->io.read(d->io.ctx, p, n);
+    if (r == (size_t)-1) return r;
+    if (r > n) r = n;
+    d->file_pos += r;
+    return r;
+}
 
 static int io_read_full(ffx_decoder *d, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     while (got < n) {
-        size_t r = d->io.read(d->io.ctx, p + got, n - got);
+        size_t r = io_read_some(d, p + got, n - got);
         if (r == (size_t)-1) return FFX_ERR_IO;
         if (r == 0) break;
         got += r;
     }
-    d->file_pos += got;
     return got == n ? 0 : 1; /* 1 = short read (EOF) */
 }
 
 static int io_seek(ffx_decoder *d, uint64_t pos) {
     if (!d->io.seek) return FFX_ERR_IO;
+    drop_pending(d);
     if (d->io.seek(d->io.ctx, pos)) return FFX_ERR_IO;
     d->file_pos = pos;
     return 0;
 }
 
+/* consume n bytes without a seek (non-seekable streams) */
+static int io_skip(ffx_decoder *d, uint64_t n) {
+    uint8_t tmp[4096];
+    while (n) {
+        size_t k = n < sizeof tmp ? (size_t)n : sizeof tmp;
+        int r = io_read_full(d, tmp, k);
+        if (r) return r < 0 ? r : FFX_ERR_IO;
+        n -= k;
+    }
+    return 0;
+}
+
 void ffx_decoder_close(ffx_decoder *d) {
     if (!d) return;
-    free(d->head); free(d->seek); free(d->buf); free(d->pcm);
+    free(d->head); free(d->seek); free(d->buf); free(d->pcm); free(d->pend);
     free(d);
 }
 
@@ -227,12 +270,14 @@ ffx_decoder *ffx_decoder_open(const ffx_io *io, int *error) {
     d->tail_len = ffx_rd32(h + 64);
     d->head_len = ffx_rd32(h + 68);
     if (!info_valid(i) || d->head_len > MAX_WRAP || d->tail_len > MAX_WRAP) { err = FFX_ERR_FORMAT; goto fail; }
+    d->nframes = i->total_frames == UINT64_MAX ? UINT64_MAX : (i->total_frames + i->frame_len - 1) / i->frame_len;
     if (d->head_len) {
         d->head = (uint8_t *)malloc(d->head_len);
         if (!d->head) goto fail;
         if (io_read_full(d, d->head, d->head_len)) { err = FFX_ERR_FORMAT; goto fail; }
     }
     d->data_start = FFX_HEADER_FIXED + (uint64_t)d->head_len;
+    if (d->seek_offset && d->seek_offset < d->data_start) d->seek_offset = 0;
     d->buf_cap = ffx_frame_max_bytes(i, i->frame_len);
     d->buf = (uint8_t *)malloc(d->buf_cap);
     d->pcm = (int32_t *)malloc(sizeof(int32_t) * (size_t)i->frame_len * i->channels);
@@ -240,18 +285,24 @@ ffx_decoder *ffx_decoder_open(const ffx_io *io, int *error) {
 
     /* seek table */
     if (d->seek_offset && io->seek) {
-        uint64_t expect = (i->total_frames + i->frame_len - 1) / i->frame_len;
         uint8_t sh[8];
+        d->seek_damaged = 1;
         if (io_seek(d, d->seek_offset) == 0 && io_read_full(d, sh, 8) == 0 && ffx_rd32(sh) == SEEK_MAGIC) {
             uint32_t cnt = ffx_rd32(sh + 4);
-            if (cnt == expect && cnt < (1u << 26)) {
+            if (cnt == d->nframes && cnt < (1u << 26)) {
                 uint8_t *raw = (uint8_t *)malloc(8 * (size_t)cnt + 4);
                 d->seek = (uint64_t *)malloc(sizeof(uint64_t) * (cnt ? cnt : 1));
                 if (raw && d->seek && io_read_full(d, raw, 8 * (size_t)cnt + 4) == 0 &&
                     ffx_crc32(0, raw, 8 * (size_t)cnt) == ffx_rd32(raw + 8 * (size_t)cnt)) {
-                    for (uint32_t k = 0; k < cnt; k++) d->seek[k] = ffx_rd64(raw + 8 * (size_t)k);
-                    d->nseek = cnt;
-                } else { free(d->seek); d->seek = NULL; }
+                    int ok = 1;
+                    for (uint32_t k = 0; k < cnt; k++) {
+                        d->seek[k] = ffx_rd64(raw + 8 * (size_t)k);
+                        uint64_t lo = k ? d->seek[k - 1] + FFX_FRAME_HEADER_SIZE : d->data_start;
+                        if (d->seek[k] < lo || d->seek[k] + FFX_FRAME_HEADER_SIZE > d->seek_offset) ok = 0;
+                    }
+                    if (ok) { d->nseek = cnt; d->seek_damaged = 0; }
+                }
+                if (!d->nseek) { free(d->seek); d->seek = NULL; }
                 free(raw);
             }
         }
@@ -268,6 +319,13 @@ fail:
 const ffx_info *ffx_decoder_info(const ffx_decoder *d) { return &d->info; }
 uint64_t ffx_decoder_tell(const ffx_decoder *d) { return d->pos; }
 void ffx_decoder_set_crc_check(ffx_decoder *d, int enable) { d->crc_check = enable; }
+void ffx_decoder_set_conceal(ffx_decoder *d, int enable) { d->conceal = enable; }
+void ffx_decoder_damage(const ffx_decoder *d, uint64_t *frames, uint64_t *samples) {
+    if (frames) *frames = d->dmg_frames;
+    if (samples) *samples = d->dmg_samples;
+}
+int ffx_decoder_seek_table_damaged(const ffx_decoder *d) { return d->seek_damaged; }
+uint64_t ffx_decoder_repaired_headers(const ffx_decoder *d) { return d->repaired; }
 
 const uint8_t *ffx_decoder_head(const ffx_decoder *d, uint32_t *len) { *len = d->head_len; return d->head; }
 
@@ -291,27 +349,183 @@ int ffx_decoder_read_tail(ffx_decoder *d, uint8_t **tail, uint32_t *len) {
     if (!d->tail_len) return 0;
     uint8_t *t = (uint8_t *)malloc(d->tail_len);
     if (!t) return FFX_ERR_MEMORY;
-    uint64_t save = d->file_pos;
-    if (io_seek(d, d->tail_offset) || io_read_full(d, t, d->tail_len) || io_seek(d, save)) { free(t); return FFX_ERR_IO; }
+    if (d->io.seek) {
+        uint64_t save = d->file_pos;
+        if (io_seek(d, d->tail_offset) || io_read_full(d, t, d->tail_len) || io_seek(d, save)) { free(t); return FFX_ERR_IO; }
+    } else {
+        /* stream: the tail follows the frames and the seek table */
+        if (d->tail_offset < d->file_pos || io_skip(d, d->tail_offset - d->file_pos) || io_read_full(d, t, d->tail_len)) { free(t); return FFX_ERR_IO; }
+    }
     *tail = t; *len = d->tail_len;
     return 0;
 }
 
-/* load the frame starting at the current file position */
+/* expected sample frames of frame k (0 if the stream length is unknown) */
+static uint32_t expected_len(const ffx_decoder *d, uint64_t k) {
+    if (d->nframes == UINT64_MAX) return 0;
+    uint64_t first = k * d->info.frame_len;
+    uint64_t left = d->info.total_frames - first;
+    return left < d->info.frame_len ? (uint32_t)left : d->info.frame_len;
+}
+
+static int plausible_nf(const ffx_decoder *d, uint32_t nf) {
+    if (nf == 0 || nf > d->info.frame_len) return 0;
+    if (d->nframes == UINT64_MAX) return 1;
+    return nf == d->info.frame_len || nf == expected_len(d, d->nframes - 1);
+}
+
+/* Scan forward for the next intact frame (magic, plausible header, payload CRC).
+ * `pre` holds bytes already consumed that may contain its start. On success the
+ * frame and everything after it are pushed back so the next read returns them. */
+static int resync(ffx_decoder *d, const uint8_t *pre, size_t pre_n, uint64_t *found, uint32_t *found_nf) {
+    size_t cap = d->buf_cap + 65536;
+    uint8_t *sb = (uint8_t *)malloc(cap);
+    if (!sb) return FFX_ERR_MEMORY;
+    memcpy(sb, pre, pre_n);
+    size_t n = pre_n, p = 0;
+    uint64_t base = d->file_pos - pre_n;
+    uint64_t limit = d->seek_offset ? d->seek_offset : UINT64_MAX;
+    int eof = 0, rc = 1;
+    for (;;) {
+        int need_more = 0;
+        while (p + 4 <= n) {
+            if (base + p >= limit) goto done;
+            if (ffx_rd32(sb + p) == FRAME_MAGIC) {
+                if (p + FFX_FRAME_HEADER_SIZE > n) { need_more = 1; break; }
+                uint32_t plen = ffx_rd32(sb + p + 4), nf = ffx_rd32(sb + p + 8);
+                if ((size_t)plen + FFX_FRAME_HEADER_SIZE <= d->buf_cap && plausible_nf(d, nf) &&
+                    base + p + FFX_FRAME_HEADER_SIZE + plen <= limit) {
+                    if (p + FFX_FRAME_HEADER_SIZE + plen > n) { need_more = 1; break; }
+                    if (ffx_crc32(0, sb + p + FFX_FRAME_HEADER_SIZE, plen) == ffx_rd32(sb + p + 12)) {
+                        /* push back sb[p..n) in front of any still pending bytes */
+                        size_t rest = d->pend_len - d->pend_pos, k = n - p;
+                        uint8_t *np = (uint8_t *)malloc(k + rest);
+                        if (!np) { rc = FFX_ERR_MEMORY; goto done; }
+                        memcpy(np, sb + p, k);
+                        if (rest) memcpy(np + k, d->pend + d->pend_pos, rest);
+                        free(d->pend);
+                        d->pend = np; d->pend_len = k + rest; d->pend_pos = 0;
+                        d->file_pos = base + p;
+                        *found = base + p; *found_nf = nf;
+                        rc = 0;
+                        goto done;
+                    }
+                }
+            }
+            p++;
+        }
+        if (need_more && eof) { p++; continue; }
+        if (!need_more && eof) goto done;
+        /* drop scanned bytes and read more */
+        if (p) { memmove(sb, sb + p, n - p); base += p; n -= p; p = 0; }
+        size_t r = io_read_some(d, sb + n, cap - n);
+        if (r == (size_t)-1) { rc = FFX_ERR_IO; goto done; }
+        if (r == 0) eof = 1;
+        n += r;
+    }
+done:
+    free(sb);
+    return rc;
+}
+
+/* Fetch the raw bytes of the next frame into `out` (header normalised).
+ * Returns 1 with *len > 0 for a readable frame, 1 with *len == 0 for a lost
+ * frame, 0 at the end of the stream, <0 on I/O error. *nf is the frame length. */
+static int next_frame(ffx_decoder *d, uint8_t *out, size_t *len, uint32_t *nf) {
+    uint64_t k = d->frame_index;
+    *len = 0;
+    if (d->eof || (d->nframes != UINT64_MAX && k >= d->nframes)) return 0;
+    uint32_t expect = expected_len(d, k);
+    *nf = expect;
+    if (k < d->skip_until) { d->frame_index++; return 1; }
+    if (d->seek && k < d->nseek) {
+        uint64_t off = d->seek[k], end = k + 1 < d->nseek ? d->seek[k + 1] : d->seek_offset;
+        d->frame_index++;
+        if (end - off > d->buf_cap) return 1;
+        if (d->file_pos != off && io_seek(d, off)) return 1;
+        int r = io_read_full(d, out, (size_t)(end - off));
+        if (r < 0) return r;
+        if (r > 0) return 1;
+        if (ffx_rd32(out) != FRAME_MAGIC || ffx_rd32(out + 4) != (uint32_t)(end - off) - FFX_FRAME_HEADER_SIZE || ffx_rd32(out + 8) != expect)
+            d->repaired++;
+        ffx_wr32(out, FRAME_MAGIC);
+        ffx_wr32(out + 4, (uint32_t)(end - off) - FFX_FRAME_HEADER_SIZE);
+        ffx_wr32(out + 8, expect);
+        *len = (size_t)(end - off);
+        return 1;
+    }
+    uint8_t h[FFX_FRAME_HEADER_SIZE];
+    int r = io_read_full(d, h, sizeof h);
+    if (r < 0) return r;
+    if (r > 0) {                                   /* truncated stream */
+        if (!expect) { d->eof = 1; return 0; }
+        d->frame_index++;
+        return 1;
+    }
+    uint32_t plen = ffx_rd32(h + 4), hnf = ffx_rd32(h + 8);
+    if (ffx_rd32(h) == FRAME_MAGIC && (size_t)plen + FFX_FRAME_HEADER_SIZE <= d->buf_cap &&
+        (expect ? hnf == expect : (hnf >= 1 && hnf <= d->info.frame_len))) {
+        memcpy(out, h, sizeof h);
+        r = io_read_full(d, out + FFX_FRAME_HEADER_SIZE, plen);
+        if (r < 0) return r;
+        d->frame_index++;
+        if (r == 0) *len = (size_t)plen + FFX_FRAME_HEADER_SIZE;
+        if (!expect) *nf = hnf;
+        return 1;
+    }
+    if (!expect) { d->eof = 1; return 0; }          /* unfinished stream: stop here */
+    /* damaged header: frame k is lost; find the next intact frame */
+    uint64_t at_bad = d->file_pos - FFX_FRAME_HEADER_SIZE;
+    d->frame_index++;
+    uint64_t at; uint32_t fnf;
+    r = resync(d, h + 1, sizeof h - 1, &at, &fnf);
+    if (r < 0) return r;
+    if (r > 0) { d->skip_until = d->nframes; return 1; }
+    /* estimate the index of the frame found: assume frames k.. share the
+     * remaining bytes evenly, the last one in proportion to its length */
+    uint64_t idx, hk = at_bad;
+    if (fnf != d->info.frame_len) idx = d->nframes - 1;
+    else if (d->seek_offset > hk) {
+        double units = (double)(d->nframes - k - 1) + (double)expected_len(d, d->nframes - 1) / d->info.frame_len;
+        double avg = (double)(d->seek_offset - hk) / units;
+        idx = k + (uint64_t)((double)(at - hk) / avg + 0.5);
+    } else idx = k + 1;
+    if (idx < k + 1) idx = k + 1;
+    if (idx > d->nframes - 1) idx = d->nframes - 1;
+    d->skip_until = idx;
+    return 1;
+}
+
+int ffx_decoder_read_frame(ffx_decoder *d, uint8_t *buf, size_t cap, size_t *len, uint64_t *first_sample, uint32_t *nframes) {
+    if (cap < d->buf_cap) return FFX_ERR_PARAM;
+    uint64_t k = d->frame_index;
+    int r = next_frame(d, buf, len, nframes);
+    if (r <= 0) return r;
+    *first_sample = k * d->info.frame_len;
+    if (!*len) { d->dmg_frames++; d->dmg_samples += *nframes; }
+    return 1;
+}
+
+/* load the next frame into pcm; returns 0, 1 at end, <0 on error */
 static int load_frame(ffx_decoder *d) {
-    uint8_t *b = d->buf;
-    int r = io_read_full(d, b, FFX_FRAME_HEADER_SIZE);
+    size_t len; uint32_t nf = 0;
+    int r = next_frame(d, d->buf, &len, &nf);
     if (r < 0) return r;
-    if (r > 0 || ffx_rd32(b) != FRAME_MAGIC) { d->eof = 1; return 1; }
-    uint32_t plen = ffx_rd32(b + 4), nf = ffx_rd32(b + 8);
-    if (nf == 0 || nf > d->info.frame_len || (size_t)plen + FFX_FRAME_HEADER_SIZE > d->buf_cap) return FFX_ERR_CORRUPT;
-    r = io_read_full(d, b + FFX_FRAME_HEADER_SIZE, plen);
-    if (r < 0) return r;
-    if (r > 0) return FFX_ERR_CORRUPT;
-    if (d->crc_check && ffx_crc32(0, b + FFX_FRAME_HEADER_SIZE, plen) != ffx_rd32(b + 12)) return FFX_ERR_CORRUPT;
-    ffx_frame_cfg c = to_cfg(&d->info);
-    long got = ffx_frame_decode(&c, b + FFX_FRAME_HEADER_SIZE, plen, d->pcm, nf);
-    if (got != (long)nf) return FFX_ERR_CORRUPT;
+    if (r == 0) { d->eof = 1; return 1; }
+    int ok = 0;
+    if (len) {
+        const uint8_t *p = d->buf + FFX_FRAME_HEADER_SIZE;
+        size_t plen = len - FFX_FRAME_HEADER_SIZE;
+        if (!d->crc_check || ffx_crc32(0, p, plen) == ffx_rd32(d->buf + 12)) {
+            ffx_frame_cfg c = to_cfg(&d->info);
+            ok = ffx_frame_decode(&c, p, plen, d->pcm, nf) == (long)nf;
+        }
+    }
+    if (!ok) {
+        if (!d->conceal || !nf) return FFX_ERR_CORRUPT;
+        memset(d->pcm, 0, sizeof(int32_t) * (size_t)nf * d->info.channels);
+        d->dmg_frames++; d->dmg_samples += nf;
+    }
     d->pcm_frames = nf;
     d->pcm_pos = 0;
     return 0;
@@ -327,7 +541,6 @@ long ffx_decoder_read(ffx_decoder *d, int32_t *out, uint32_t max_frames) {
             int r = load_frame(d);
             if (r < 0) return r;
             if (r > 0) break;
-            d->frame_index++;
         }
         uint32_t n = d->pcm_frames - d->pcm_pos;
         if (n > max_frames - done) n = max_frames - done;
@@ -347,13 +560,11 @@ int ffx_decoder_seek(ffx_decoder *d, uint64_t frame) {
         return 0;
     }
     uint64_t idx = frame / i->frame_len;
-    uint64_t off;
-    if (d->seek && idx < d->nseek) off = d->seek[idx];
-    else {
-        /* walk frame headers */
-        int r = io_seek(d, d->data_start);
-        if (r) return r;
-        off = d->data_start;
+    d->skip_until = 0;
+    if (!(d->seek && idx < d->nseek)) {
+        /* no usable seek table: walk frame headers */
+        uint64_t off = d->data_start;
+        if (io_seek(d, off)) return FFX_ERR_IO;
         for (uint64_t k = 0; k < idx; k++) {
             uint8_t h[FFX_FRAME_HEADER_SIZE];
             if (io_read_full(d, h, sizeof h) || ffx_rd32(h) != FRAME_MAGIC) return FFX_ERR_CORRUPT;
@@ -361,13 +572,12 @@ int ffx_decoder_seek(ffx_decoder *d, uint64_t frame) {
             if (io_seek(d, off)) return FFX_ERR_IO;
         }
     }
-    if (io_seek(d, off)) return FFX_ERR_IO;
+    d->frame_index = idx;
     d->eof = 0;
     d->pcm_frames = d->pcm_pos = 0;
     int r = load_frame(d);
     if (r < 0) return r;
     if (r > 0) { d->pos = frame; return 0; }
-    d->frame_index = idx + 1;
     uint64_t within = frame - idx * i->frame_len;
     if (within > d->pcm_frames) within = d->pcm_frames;
     d->pcm_pos = (uint32_t)within;
