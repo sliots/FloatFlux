@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.15)
-project(FloatFlux VERSION 1.0.0 LANGUAGES C)
+file(STRINGS core/ffx.h FFX_VERSION_LINE REGEX "^#define FFX_VERSION_STRING")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" FFX_VERSION "${FFX_VERSION_LINE}")
+project(FloatFlux VERSION ${FFX_VERSION} LANGUAGES C)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+# static C runtime on Windows: ffx.exe runs without the VC++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 

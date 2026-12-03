@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the SIMD code paths of ffx on a synthetic 60 s stereo float signal.
+"""Compare the SIMD code paths of ffx on a synthetic 30 s stereo float signal.
 
 usage: simd_bench.py path/to/ffx [workdir]
 Single-threaded encode/decode times for the default path (AVX2 on capable x86)
@@ -9,7 +9,7 @@ import math, os, random, struct, subprocess, sys, tempfile, time
 FFX = os.path.abspath(sys.argv[1])
 WORK = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="ffx_bench_")
 os.makedirs(WORK, exist_ok=True)
-rate, secs = 48000, 60
+rate, secs = 48000, 30
 rng = random.Random(7)
 src = os.path.join(WORK, "bench.wav")
 if not os.path.exists(src):

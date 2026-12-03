@@ -1,54 +1,153 @@
 name: build
 
+# Every push / PR: build and test on Linux, macOS and Windows, build the
+# foobar2000 component. A push to main whose FFX_VERSION_STRING (core/ffx.h) has
+# no release yet publishes release v<version> and updates the Scoop manifest.
 on:
   push:
+    branches: ['**']
+    paths-ignore: ['bucket/**', '**.md']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   posix:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+            ldlibs: -static -lpthread
+          - os: macos-latest
+            name: macos-arm64
+            ldlibs: -lpthread
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build
-        run: make
-      - name: Round-trip + seek tests
+        run: make LDLIBS="${{ matrix.ldlibs }}"
+      - name: Tests (round trip, seek, damage; every SIMD path)
         run: make test
+      - name: SIMD paths benchmark
+        run: python3 tools/simd_bench.py ./ffx
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp ffx LICENSE README.md README.zh-CN.md dist/
+          tar -C dist -czf floatflux-${{ matrix.name }}.tar.gz .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: floatflux-${{ matrix.name }}
+          path: floatflux-${{ matrix.name }}.tar.gz
 
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: microsoft/setup-msbuild@v2
-      - name: Build CLI (CMake, x64)
+      - uses: actions/checkout@v7
+      - uses: microsoft/setup-msbuild@v3
+      - name: Build CLI (x64, x86)
         run: |
-          cmake -S . -B build -A x64
-          cmake --build build --config Release
-      - name: Round-trip tests
-        run: python tests/run_tests.py build/Release/ffx.exe
+          cmake -S . -B build64 -A x64
+          cmake --build build64 --config Release
+          cmake -S . -B build32 -A Win32
+          cmake --build build32 --config Release
+      - name: Tests (x64)
+        run: python tests/run_tests.py build64/Release/ffx.exe
+      - name: Tests (x86)
+        run: python tests/run_tests.py build32/Release/ffx.exe
+      - name: SIMD paths benchmark (x64)
+        run: python tools/simd_bench.py build64/Release/ffx.exe
       - name: Fetch foobar2000 SDK
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://www.foobar2000.org/downloads/SDK-2026-10-01.7z -OutFile sdk.7z
-          7z x sdk.7z -osdk
-      - name: Build foo_input_ffx (x86 + x64)
+          7z x sdk.7z -osdk | Out-Null
+      - name: Build foo_input_ffx (x86, x64)
         run: |
           msbuild foo_input_ffx/foo_input_ffx.sln /m /p:Configuration=Release /p:Platform=x86
           msbuild foo_input_ffx/foo_input_ffx.sln /m /p:Configuration=Release /p:Platform=x64
-      - name: Package .fb2k-component
+      - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force pkg/x64 | Out-Null
+          New-Item -ItemType Directory -Force pkg/x64, win64, win32 | Out-Null
           Copy-Item foo_input_ffx/bin/Win32/Release/foo_input_ffx.dll pkg/
           Copy-Item foo_input_ffx/bin/x64/Release/foo_input_ffx.dll pkg/x64/
           Compress-Archive -Path pkg/* -DestinationPath foo_input_ffx.zip
           Move-Item foo_input_ffx.zip foo_input_ffx.fb2k-component
-      - uses: actions/upload-artifact@v4
+          Copy-Item build64/Release/ffx.exe, LICENSE, README.md, README.zh-CN.md win64/
+          Copy-Item build32/Release/ffx.exe, LICENSE, README.md, README.zh-CN.md win32/
+          Compress-Archive -Path win64/* -DestinationPath floatflux-win64.zip
+          Compress-Archive -Path win32/* -DestinationPath floatflux-win32.zip
+      - uses: actions/upload-artifact@v7
         with:
           name: floatflux-windows
           path: |
-            build/Release/ffx.exe
+            floatflux-win64.zip
+            floatflux-win32.zip
             foo_input_ffx.fb2k-component
+
+  release:
+    needs: [posix, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        id: ver
+        run: |
+          v=$(sed -n 's/^#define FFX_VERSION_STRING "\(.*\)"/\1/p' core/ffx.h)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" > /dev/null 2>&1; then
+            echo "v$v is already released"; echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v8
+        if: steps.ver.outputs.new == 'true'
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish release
+        if: steps.ver.outputs.new == 'true'
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          mkdir release
+          cp artifacts/floatflux-win64.zip       release/floatflux-$v-win64.zip
+          cp artifacts/floatflux-win32.zip       release/floatflux-$v-win32.zip
+          cp artifacts/floatflux-linux-x64.tar.gz   release/floatflux-$v-linux-x64.tar.gz
+          cp artifacts/floatflux-macos-arm64.tar.gz release/floatflux-$v-macos-arm64.tar.gz
+          cp artifacts/foo_input_ffx.fb2k-component release/foo_input_ffx-$v.fb2k-component
+          (cd release && sha256sum * > SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          ## FloatFlux $v
+
+          | File | Contents |
+          |---|---|
+          | \`foo_input_ffx-$v.fb2k-component\` | foobar2000 input component (x86 + x64) |
+          | \`floatflux-$v-win64.zip\` / \`win32.zip\` | \`ffx.exe\` command-line tool for Windows |
+          | \`floatflux-$v-linux-x64.tar.gz\` | \`ffx\` for Linux x86-64 (static) |
+          | \`floatflux-$v-macos-arm64.tar.gz\` | \`ffx\` for macOS on Apple silicon |
+
+          Scoop: \`scoop bucket add floatflux https://github.com/${{ github.repository }}\` then \`scoop install floatflux\`.
+          EOF
+          gh release create "v$v" release/* --target "${{ github.sha }}" --title "FloatFlux $v" --notes-file notes.md
+      - name: Update Scoop manifest
+        if: steps.ver.outputs.new == 'true'
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          h64=$(sha256sum release/floatflux-$v-win64.zip | cut -d' ' -f1)
+          h32=$(sha256sum release/floatflux-$v-win32.zip | cut -d' ' -f1)
+          python3 tools/update_scoop.py bucket/floatflux.json "$v" "$h64" "$h32" "${{ github.repository }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/floatflux.json
+          git commit -m "scoop: floatflux $v"
+          git push origin HEAD:main
