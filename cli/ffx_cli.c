@@ -625,7 +625,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(s, "-q")) g_quiet = 1;
             else if (!strcmp(s, "--frame") && a + 1 < argc) o.frame_len = (uint32_t)atoi(argv[++a]);
             else if (!strcmp(s, "-h") || !strcmp(s, "--help")) { usage(); return 0; }
-            else if (!strcmp(s, "--version")) { printf("ffx %s\n", FFX_VERSION_STRING); return 0; }
+            else if (!strcmp(s, "--version")) { printf("ffx %s (%s)\n", FFX_VERSION_STRING, ffx_simd()); return 0; }
             else { err("unknown option %s", s); usage(); return 2; }
         } else files[nfiles++] = s;
     }

@@ -133,6 +133,8 @@ int ffx_decoder_read_frame(ffx_decoder *d, uint8_t *buf, size_t cap, size_t *len
                            uint64_t *first_sample, uint32_t *nframes);
 
 const char *ffx_strerror(int err);
+/* SIMD code path in use: "AVX2", "SSE2", "NEON" or "scalar". */
+const char *ffx_simd(void);
 
 #ifdef __cplusplus
 }

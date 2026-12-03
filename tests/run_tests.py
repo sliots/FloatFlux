@@ -150,10 +150,12 @@ for name, kw in cases:
             print(f"FAIL mismatch {name} {level}")
             failures += 1
             continue
-        r = run(["-q", "-t", enc])
-        if r.returncode:
-            print(f"FAIL test {name} {level}: {r.stderr.decode().strip()}")
-            failures += 1
+        # verify with every SIMD path (on x86 the encoder used AVX2 when available)
+        for env in (None, dict(os.environ, FFX_SIMD="sse2")):
+            r = run(["-q", "-t", enc], env=env)
+            if r.returncode:
+                print(f"FAIL test {name} {level} {'sse2' if env else ''}: {r.stderr.decode().strip()}")
+                failures += 1
         if SEEK:
             r = subprocess.run([SEEK, enc, "50"], capture_output=True)
             if r.returncode:

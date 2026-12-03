@@ -24,7 +24,7 @@ static int T(const char*n,int d){const char*v=getenv(n);return v?atoi(v):d;}
 #define TUNE(n,d) (d)
 #endif
 
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 #include <arm_neon.h>
 #define FFX_NEON 1
 #elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -32,9 +32,29 @@ static int T(const char*n,int d){const char*v=getenv(n);return v?atoi(v):d;}
 #define FFX_SSE2 1
 #endif
 
+/* x86: this file is compiled twice. ffx_codec_avx2.c includes it with
+ * FFX_AVX2_BUILD and AVX2 code generation enabled; the normal build renames its
+ * entry points to *_base and dispatches at run time (see the end of the file).
+ * Both builds produce bit-identical output. */
+#if defined(FFX_AVX2_BUILD)
+#include <immintrin.h>
+#define FFX_AVX2 1
+#define FFX_SECONDARY 1
+#define FFX_ENC_NAME ffx_frame_encode_avx2
+#define FFX_DEC_NAME ffx_frame_decode_avx2
+#elif defined(FFX_SSE2) && !defined(FFX_NO_AVX2)
+#define FFX_DISPATCH 1
+#define FFX_ENC_NAME ffx_frame_encode_base
+#define FFX_DEC_NAME ffx_frame_decode_base
+#else
+#define FFX_ENC_NAME ffx_frame_encode
+#define FFX_DEC_NAME ffx_frame_decode
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Profiles                                                            */
 /* ------------------------------------------------------------------ */
+#ifndef FFX_SECONDARY
 const ffx_profile ffx_profiles[FFX_LEVELS] = {
     /* 0 fast    */ { 2, {4, 16}, {6, 4}, 3, 0, {0, 0, 0},        {0, 0, 0} },
     /* 1 normal  */ { 2, {4, 16}, {6, 4}, 3, 1, {32, 0, 0},       {11, 0, 0} },
@@ -42,10 +62,12 @@ const ffx_profile ffx_profiles[FFX_LEVELS] = {
     /* 3 extra   */ { 2, {4, 16}, {6, 4}, 3, 2, {256, 16, 0},     {14, 11, 0} },
     /* 4 insane  */ { 2, {4, 16}, {6, 4}, 3, 2, {256, 16, 0},     {14, 11, 0} },
 };
+#endif
 
 /* ------------------------------------------------------------------ */
 /* CRC32                                                               */
 /* ------------------------------------------------------------------ */
+#ifndef FFX_SECONDARY
 uint32_t ffx_crc32(uint32_t crc, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     crc = ~crc;
@@ -58,6 +80,7 @@ uint32_t ffx_crc32(uint32_t crc, const void *data, size_t len) {
     while (len--) crc = crc_table[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8);
     return ~crc;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Raw bit I/O (LSB first)                                             */
@@ -280,7 +303,19 @@ typedef struct {
 FFX_INLINE int16_t sat16(int64_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v; }
 
 static int32_t nn_dot(const int16_t *a, const int16_t *b, int n) {
-#if defined(FFX_NEON)
+#if defined(FFX_AVX2)
+    __m256i s = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(a + i)), _mm256_loadu_si256((const __m256i *)(b + i))));
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(a + i + 16)), _mm256_loadu_si256((const __m256i *)(b + i + 16))));
+    }
+    if (i < n) s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(a + i)), _mm256_loadu_si256((const __m256i *)(b + i))));
+    __m128i t = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4E));
+    t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xB1));
+    return _mm_cvtsi128_si32(t);
+#elif defined(FFX_NEON)
     int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
     for (int i = 0; i < n; i += 16) {
         int16x8_t a0 = vld1q_s16(a + i), b0 = vld1q_s16(b + i);
@@ -308,7 +343,10 @@ static int32_t nn_dot(const int16_t *a, const int16_t *b, int n) {
 }
 
 static void nn_adapt(int16_t *w, const int16_t *d, int dir, int n) {
-#if defined(FFX_NEON)
+#if defined(FFX_AVX2)
+    if (dir > 0) for (int i = 0; i < n; i += 16) _mm256_storeu_si256((__m256i *)(w + i), _mm256_add_epi16(_mm256_loadu_si256((const __m256i *)(w + i)), _mm256_loadu_si256((const __m256i *)(d + i))));
+    else         for (int i = 0; i < n; i += 16) _mm256_storeu_si256((__m256i *)(w + i), _mm256_sub_epi16(_mm256_loadu_si256((const __m256i *)(w + i)), _mm256_loadu_si256((const __m256i *)(d + i))));
+#elif defined(FFX_NEON)
     if (dir > 0) for (int i = 0; i < n; i += 8) vst1q_s16(w + i, vaddq_s16(vld1q_s16(w + i), vld1q_s16(d + i)));
     else         for (int i = 0; i < n; i += 8) vst1q_s16(w + i, vsubq_s16(vld1q_s16(w + i), vld1q_s16(d + i)));
 #elif defined(FFX_SSE2)
@@ -559,9 +597,11 @@ static int bytes_per_sample(const ffx_frame_cfg *cfg) {
     return cfg->sample_type == FFX_SAMPLE_FLOAT ? 4 : (cfg->bits + 7) / 8;
 }
 
+#ifndef FFX_SECONDARY
 size_t ffx_frame_bound(const ffx_frame_cfg *cfg, uint32_t nframes) {
     return (size_t)nframes * cfg->channels * bytes_per_sample(cfg) + 64;
 }
+#endif
 
 static size_t write_verbatim(const ffx_frame_cfg *cfg, const int32_t *in, uint32_t nframes, uint8_t *out) {
     int bps = bytes_per_sample(cfg);
@@ -834,8 +874,8 @@ static int level_variants(int level, ffx_profile *v) {
     return n;
 }
 
-size_t ffx_frame_encode(const ffx_frame_cfg *cfg, int level, const int32_t *in, uint32_t nframes,
-                        uint8_t *out, size_t cap) {
+size_t FFX_ENC_NAME(const ffx_frame_cfg *cfg, int level, const int32_t *in, uint32_t nframes,
+                    uint8_t *out, size_t cap) {
     const size_t n = (size_t)nframes * cfg->channels;
     if (level < 0) level = 0;
     if (level >= FFX_LEVELS) level = FFX_LEVELS - 1;
@@ -883,7 +923,7 @@ size_t ffx_frame_encode(const ffx_frame_cfg *cfg, int level, const int32_t *in, 
     return best;
 }
 
-long ffx_frame_decode(const ffx_frame_cfg *cfg, const uint8_t *in, size_t len, int32_t *out, uint32_t nframes) {
+long FFX_DEC_NAME(const ffx_frame_cfg *cfg, const uint8_t *in, size_t len, int32_t *out, uint32_t nframes) {
     const int C = cfg->channels;
     const size_t n = (size_t)nframes * C;
     const int isf = cfg->sample_type == FFX_SAMPLE_FLOAT;
@@ -987,3 +1027,64 @@ long ffx_frame_decode(const ffx_frame_cfg *cfg, const uint8_t *in, size_t len, i
     codec_free(&cs);
     return (long)nframes;
 }
+
+/* ------------------------------------------------------------------ */
+/* Run-time dispatch (x86)                                             */
+/* ------------------------------------------------------------------ */
+#if defined(FFX_DISPATCH)
+#include <stdlib.h>
+#if !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+size_t ffx_frame_encode_avx2(const ffx_frame_cfg *, int, const int32_t *, uint32_t, uint8_t *, size_t);
+long ffx_frame_decode_avx2(const ffx_frame_cfg *, const uint8_t *, size_t, int32_t *, uint32_t);
+
+/* AVX2 in the CPU and enabled by the OS (XSAVE of YMM state). Cheap enough to
+ * evaluate per frame, which avoids shared mutable state. FFX_SIMD=sse2 in the
+ * environment forces the baseline path (testing). */
+static int use_avx2(void) {
+    const char *e = getenv("FFX_SIMD");
+    if (e && (e[0] == 's' || e[0] == 'S')) return 0;
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuid(r, 1);
+    if (!(r[2] & (1 << 27)) || !(r[2] & (1 << 28))) return 0;
+    if ((_xgetbv(0) & 6) != 6) return 0;
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 5) & 1;
+#else
+    unsigned a, b, c, d;
+    if (!__get_cpuid(0, &a, &b, &c, &d) || a < 7) return 0;
+    __get_cpuid(1, &a, &b, &c, &d);
+    if (!(c & (1u << 27)) || !(c & (1u << 28))) return 0;
+    unsigned lo, hi;
+    __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    (void)hi;
+    if ((lo & 6) != 6) return 0;
+    __cpuid_count(7, 0, a, b, c, d);
+    return (b >> 5) & 1;
+#endif
+}
+
+size_t ffx_frame_encode(const ffx_frame_cfg *cfg, int level, const int32_t *in, uint32_t nframes, uint8_t *out, size_t cap) {
+    return use_avx2() ? ffx_frame_encode_avx2(cfg, level, in, nframes, out, cap)
+                      : ffx_frame_encode_base(cfg, level, in, nframes, out, cap);
+}
+long ffx_frame_decode(const ffx_frame_cfg *cfg, const uint8_t *in, size_t len, int32_t *out, uint32_t nframes) {
+    return use_avx2() ? ffx_frame_decode_avx2(cfg, in, len, out, nframes)
+                      : ffx_frame_decode_base(cfg, in, len, out, nframes);
+}
+const char *ffx_simd(void) { return use_avx2() ? "AVX2" : "SSE2"; }
+#elif !defined(FFX_SECONDARY)
+const char *ffx_simd(void) {
+#if defined(FFX_NEON)
+    return "NEON";
+#elif defined(FFX_SSE2)
+    return "SSE2";
+#else
+    return "scalar";
+#endif
+}
+#endif

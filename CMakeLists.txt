@@ -9,12 +9,16 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_library(floatflux STATIC
   core/ffx_codec.c
+  core/ffx_codec_avx2.c
   core/ffx_format.c
   core/ffx_md5.c)
 target_include_directories(floatflux PUBLIC core)
 
 if(MSVC)
   target_compile_options(floatflux PRIVATE /O2 /W3)
+  if(CMAKE_GENERATOR_PLATFORM MATCHES "^(x64|Win32)$" OR (NOT CMAKE_GENERATOR_PLATFORM AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86"))
+    set_source_files_properties(core/ffx_codec_avx2.c PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+  endif()
   target_compile_definitions(floatflux PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
   target_compile_options(floatflux PRIVATE -O3 -Wall -Wextra)

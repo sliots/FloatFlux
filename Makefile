@@ -4,7 +4,7 @@ CFLAGS  ?= -O3
 CFLAGS  += -std=gnu99 -Wall -Wextra
 LDLIBS  += -lpthread
 
-CORE = core/ffx_codec.c core/ffx_format.c core/ffx_md5.c
+CORE = core/ffx_codec.c core/ffx_codec_avx2.c core/ffx_format.c core/ffx_md5.c
 HDRS = core/ffx.h core/ffx_internal.h core/ffx_tables.h
 
 all: ffx
