@@ -11,14 +11,15 @@
 extern "C" {
 #endif
 
-#define FFX_VERSION_MAJOR 1
+#define FFX_VERSION_MAJOR 2
 #define FFX_VERSION_MINOR 0
-#define FFX_VERSION_PATCH 1
+#define FFX_VERSION_PATCH 0
 #define FFX_STR_(x) #x
 #define FFX_STR(x) FFX_STR_(x)
 #define FFX_VERSION_STRING FFX_STR(FFX_VERSION_MAJOR) "." FFX_STR(FFX_VERSION_MINOR) "." FFX_STR(FFX_VERSION_PATCH)
 #define FFX_VERSION_NUM ((FFX_VERSION_MAJOR << 16) | (FFX_VERSION_MINOR << 8) | FFX_VERSION_PATCH)
-#define FFX_FORMAT_VERSION 1
+#define FFX_FORMAT_VERSION 2   /* written by the encoder; versions 1 and 2 are read */
+#define FFX_FILE_EXTENSION ".fflx"
 
 /* Symbols are exported from the shared library (floatflux.dll / libfloatflux).
  * Define FFX_SHARED when using the DLL on Windows; FFX_BUILDING is set while
@@ -37,6 +38,17 @@ extern "C" {
 
 #define FFX_TYPE_INT   0
 #define FFX_TYPE_FLOAT 1
+
+/* original file container, restored on decode */
+#define FFX_CONTAINER_WAV  0   /* RIFF WAVE, RF64, BW64 */
+#define FFX_CONTAINER_W64  1   /* Sony Wave64 */
+#define FFX_CONTAINER_AIFF 2   /* AIFF / AIFF-C */
+#define FFX_CONTAINER_CAF  3   /* Apple Core Audio Format */
+#define FFX_CONTAINER_RAW  4   /* headerless PCM */
+
+/* byte layout of the PCM data (ffx_info.layout); 0 = WAV layout */
+#define FFX_LAYOUT_BIG_ENDIAN 1
+#define FFX_LAYOUT_SIGNED8    2   /* 8-bit samples are signed (WAV's are unsigned) */
 
 #define FFX_LEVEL_FAST    0
 #define FFX_LEVEL_NORMAL  1
@@ -62,9 +74,12 @@ typedef struct ffx_info {
     uint32_t frame_len;     /* sample frames per codec frame */
     uint32_t channel_mask;  /* WAVE_FORMAT_EXTENSIBLE speaker mask, 0 = unspecified */
     int md5_valid;
-    uint8_t md5[16];        /* MD5 of the PCM data bytes (little endian, WAV layout) */
+    uint8_t md5[16];        /* MD5 of the PCM data bytes as stored in the original file (see layout) */
     int level;              /* compression level used by the encoder, -1 if unknown */
     uint32_t encoder_version; /* encoder FFX_VERSION_NUM, 0 if unknown */
+    int container;          /* FFX_CONTAINER_* of the original file */
+    int layout;             /* FFX_LAYOUT_* flags of the PCM bytes (packing, MD5) */
+    int format_version;     /* stream format version (decoder: of the file; 0 = current) */
 } ffx_info;
 
 /* ---- MD5 ---------------------------------------------------------------- */
@@ -73,23 +88,31 @@ FFX_API void ffx_md5_init(ffx_md5 *ctx);
 FFX_API void ffx_md5_update(ffx_md5 *ctx, const void *data, size_t size);
 FFX_API void ffx_md5_final(ffx_md5 *ctx, uint8_t out[16]);
 
-/* ---- Sample packing (WAV byte layout <-> codec int32 representation) ------ */
-/* Codec representation: interleaved int32; integers sign-extended, floats as raw bit pattern. */
+/* ---- Sample packing (PCM bytes <-> codec int32 representation) ----------- */
+/* Codec representation: interleaved int32; integers sign-extended, floats as raw bit pattern.
+ * The byte layout follows info->layout (0 = little endian, unsigned 8-bit as in WAV). */
 FFX_API size_t ffx_bytes_per_sample(const ffx_info *info);
 FFX_API void ffx_unpack(const ffx_info *info, const uint8_t *src, int32_t *dst, size_t samples);
 FFX_API void ffx_pack(const ffx_info *info, const int32_t *src, uint8_t *dst, size_t samples);
 
-/* ---- Frame codec ------------------------------------------------------- */
-/* Worst case size of one encoded frame including its 16-byte header. */
+/* ---- Frame codec -------------------------------------------------------
+ * Frame header, format 2 (20 bytes): "FXFR" u32 payload_len, u32 nframes,
+ * u32 frame index, u32 crc32(bytes 4..15 + payload).
+ * Format 1 (16 bytes) had no index and a CRC of the payload only. The frame
+ * functions use info->format_version (0 = current). */
+#define FFX_FRAME_HEADER_SIZE 20
+#define FFX_FRAME_HEADER_SIZE_V1 16
+FFX_API size_t ffx_frame_header_size(const ffx_info *info);
+/* Worst case size of one encoded frame including its header. */
 FFX_API size_t ffx_frame_max_bytes(const ffx_info *info, uint32_t nframes);
-/* Encode one frame (header + payload) into out. Returns bytes written, 0 on error. */
+/* Encode frame number `index` (header + payload) into out. Returns bytes written, 0 on error. */
 FFX_API size_t ffx_encode_frame(const ffx_info *info, int level, const int32_t *samples, uint32_t nframes,
-                        uint8_t *out, size_t cap);
+                                uint32_t index, uint8_t *out, size_t cap);
 /* Decode a frame (header + payload). Returns sample frames decoded or a negative error. */
 FFX_API long ffx_decode_frame(const ffx_info *info, const uint8_t *frame, size_t len, int32_t *out, uint32_t max_frames);
-/* Parse a 16-byte frame header: payload length and sample frames. Returns 0 if valid. */
-FFX_API int ffx_parse_frame_header(const uint8_t hdr[16], uint32_t *payload_len, uint32_t *nframes);
-#define FFX_FRAME_HEADER_SIZE 16
+/* Parse a frame header: payload length, sample frames and (format 2) frame index.
+ * Returns 0 if the magic is present. */
+FFX_API int ffx_parse_frame_header(const ffx_info *info, const uint8_t *hdr, uint32_t *payload_len, uint32_t *nframes, uint32_t *index);
 
 /* ---- Stream header ------------------------------------------------------ */
 #define FFX_HEADER_FIXED 80
@@ -97,6 +120,9 @@ FFX_API int ffx_parse_frame_header(const uint8_t hdr[16], uint32_t *payload_len,
 FFX_API size_t ffx_header_size(uint32_t head_len);
 FFX_API void ffx_write_header(uint8_t *out, const ffx_info *info, const uint8_t *head, uint32_t head_len,
                       uint64_t seek_offset, uint64_t tail_offset, uint32_t tail_len);
+/* Canonical WAV header (<= 68 bytes) for `data_bytes` of PCM; returns its length.
+ * Uses WAVE_FORMAT_EXTENSIBLE for > 2 channels, a channel mask or > 16-bit PCM. */
+FFX_API size_t ffx_wav_header(uint8_t out[68], const ffx_info *info, uint64_t data_bytes);
 /* Choose the codec frame length for a stream */
 FFX_API uint32_t ffx_default_frame_len(uint32_t sample_rate, int channels);
 
@@ -124,9 +150,10 @@ typedef struct ffx_out {
 } ffx_out;
 typedef struct ffx_encoder ffx_encoder;
 typedef struct ffx_tags ffx_tags;
-/* info: sample_type, bits, channels, sample_rate, channel_mask (frame_len 0 = default).
- * head: the original WAV bytes before the PCM data, restored on decode; NULL makes
- * the encoder write a canonical WAV header instead. */
+/* info: sample_type, bits, channels, sample_rate, channel_mask, container, layout
+ * (frame_len 0 = default). head: the original file bytes before the PCM data,
+ * restored on decode; NULL with FFX_CONTAINER_WAV makes the encoder write a
+ * canonical WAV header, NULL with FFX_CONTAINER_RAW stores no header. */
 FFX_API ffx_encoder *ffx_encoder_open(const ffx_out *out, const ffx_info *info, int level,
                                       const uint8_t *head, uint32_t head_len, int *error);
 /* Interleaved samples in codec representation (see ffx_unpack). Returns 0 or <0. */
@@ -149,6 +176,9 @@ FFX_API const ffx_info *ffx_decoder_info(const ffx_decoder *d);
 FFX_API long ffx_decoder_read(ffx_decoder *d, int32_t *out, uint32_t max_frames);
 /* Seek to an absolute sample frame. Requires a seekable io. */
 FFX_API int ffx_decoder_seek(ffx_decoder *d, uint64_t frame);
+/* Position the stream so that the next ffx_decoder_read_frame() returns codec
+ * frame `index` (nothing is decoded). Requires a seekable io. */
+FFX_API int ffx_decoder_seek_frame(ffx_decoder *d, uint64_t index);
 FFX_API uint64_t ffx_decoder_tell(const ffx_decoder *d);
 /* Average compressed bitrate in bits per second (0 if unknown). */
 FFX_API double ffx_decoder_bitrate(const ffx_decoder *d);
@@ -201,6 +231,8 @@ FFX_API const uint8_t *ffx_tags_value(const ffx_tags *t, int index, uint32_t *si
 FFX_API int ffx_tags_find(const ffx_tags *t, const char *key);            /* index or -1 */
 FFX_API const char *ffx_tags_get(const ffx_tags *t, const char *key);     /* text value or NULL */
 FFX_API int ffx_tags_set(ffx_tags *t, const char *key, const char *value); /* NULL/"" removes */
+/* text value of `size` bytes; NUL bytes inside separate multiple values */
+FFX_API int ffx_tags_set_text(ffx_tags *t, const char *key, const char *value, uint32_t size);
 FFX_API int ffx_tags_set_binary(ffx_tags *t, const char *key, const void *data, uint32_t size);
 FFX_API int ffx_tags_remove(ffx_tags *t, const char *key);                /* 1 if removed */
 /* key NULL = "Cover Art (Front)" */
@@ -217,9 +249,9 @@ FFX_API int ffx_tags_read(const ffx_io *io, uint64_t start, uint64_t file_size, 
  * cross C runtimes); available when linking the library statically. */
 FILE *ffx_fopen(const char *path_utf8, const char *mode);
 int ffx_remove(const char *path_utf8);
-/* Read the tags of a .ffx file (*out is an empty set when it has none). */
+/* Read the tags of a FloatFlux file (*out is an empty set when it has none). */
 FFX_API int ffx_file_read_tags(const char *path_utf8, ffx_tags **out);
-/* Replace the tags of a .ffx file in place; only the bytes after the codec data
+/* Replace the tags of a FloatFlux file in place; only the bytes after the codec data
  * are rewritten. An empty set removes the tag. */
 FFX_API int ffx_file_write_tags(const char *path_utf8, const ffx_tags *t);
 

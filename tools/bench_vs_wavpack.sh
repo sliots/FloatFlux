@@ -11,9 +11,9 @@ total=$(cat "$DIR"/*.wav | wc -c)
 
 ffx_run() {  # level threads
   local t0 t1 t2 sz
-  t0=$(now); for f in "$DIR"/*.wav; do "$FFX" -q -y "$1" -j "$2" "$f" -o "$TMP/$(basename "${f%.wav}").ffx"; done
-  t1=$(now); for f in "$TMP"/*.ffx; do "$FFX" -q -y -d -j "$2" "$f" -o "$TMP/out.wav"; done
-  t2=$(now); sz=$(cat "$TMP"/*.ffx | wc -c)
+  t0=$(now); for f in "$DIR"/*.wav; do "$FFX" -q -y "$1" -j "$2" "$f" -o "$TMP/$(basename "${f%.wav}").fflx"; done
+  t1=$(now); for f in "$TMP"/*.fflx; do "$FFX" -q -y -d -j "$2" "$f" -o "$TMP/out.wav"; done
+  t2=$(now); sz=$(cat "$TMP"/*.fflx | wc -c)
   perl -e "printf \"| ffx %-4s | %-7s | %6.2f%% | %6.2fs | %6.2fs |\n\", '$1', '$3', 100*$sz/$total, $t1-$t0, $t2-$t1"
   rm -f "$TMP"/*.ffx
 }

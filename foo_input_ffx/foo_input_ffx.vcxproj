@@ -121,6 +121,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="foo_input_ffx.cpp" />
+    <ClCompile Include="cue_helpers.cpp" />
     <ClCompile Include="..\core\ffx_codec.c" />
     <ClCompile Include="..\core\ffx_codec_avx2.c">
       <EnableEnhancedInstructionSet Condition="'$(Platform)'=='Win32' Or '$(Platform)'=='x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>

@@ -111,6 +111,11 @@ int ffx_tags_set(ffx_tags *t, const char *key, const char *value) {
     return set_item(t, key, value, (uint32_t)n, 0);
 }
 
+int ffx_tags_set_text(ffx_tags *t, const char *key, const char *value, uint32_t size) {
+    if (!value || !size) { ffx_tags_remove(t, key); return 0; }
+    return set_item(t, key, value, size, 0);
+}
+
 int ffx_tags_set_binary(ffx_tags *t, const char *key, const void *data, uint32_t size) {
     return set_item(t, key, data, size, 1);
 }

@@ -1,7 +1,7 @@
 /* Exercises the streaming decoder API the way the foobar2000 component uses it:
  * callback I/O, sequential decoding in small blocks, sample-accurate random seeks,
  * and tolerance of trailing APEv2 tags.
- * usage: seek_test file.ffx [seeks] */
+ * usage: seek_test file.fflx [seeks] */
 #include "../core/ffx.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +47,7 @@ static int32_t *decode_all(const uint8_t *data, size_t n, int seekable, uint64_t
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: seek_test file.ffx [seeks]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: seek_test file.fflx [seeks]\n"); return 2; }
     int seeks = argc > 2 ? atoi(argv[2]) : 200;
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }

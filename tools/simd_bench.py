@@ -43,7 +43,7 @@ print(f"{'path':6s} {'level':5s} {'encode':>8s} {'decode':>8s}")
 outs = {}
 for name, env in (("auto", dict(os.environ)), ("sse2", dict(os.environ, FFX_SIMD="sse2"))):
     for level in ("-0", "-1", "-2"):
-        enc = os.path.join(WORK, f"b{level}.{name}.ffx")
+        enc = os.path.join(WORK, f"b{level}.{name}.fflx")
         dec = os.path.join(WORK, f"b{level}.{name}.wav")
         te = min(timed(["-q", "-y", "-j1", level, src, "-o", enc], env) for _ in range(2))
         td = min(timed(["-q", "-y", "-j1", "-d", enc, "-o", dec], env) for _ in range(2))

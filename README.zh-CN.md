@@ -1,4 +1,4 @@
-# FloatFlux (`.ffx`)
+# FloatFlux (`.fflx`)
 
 [English](README.md) | **简体中文**
 
@@ -18,13 +18,13 @@ FloatFlux 是一个无损音频编解码器，针对 **32 位浮点 PCM** 优化
 ## 主要特性
 
 **通用**
-- 无损：解码结果与原 WAV **逐字节一致**，WAV 头、LIST/bext 等附加块、奇数填充字节都会保留。
-- 一个命令行工具完成所有操作：`ffx` 编码 | `-d` 解码 | `-t` 校验 | `-i` 查看信息 | `-e` 编辑标签。扩展名 `.ffx`。
+- 无损：解码结果与原文件（WAV、AIFF、CAF 等）**逐字节一致**，文件头、所有附加块、填充字节以及样本的字节序都会保留。
+- 一个命令行工具完成所有操作：`ffx` 编码 | `-d` 解码 | `-t` 校验 | `-i` 查看信息 | `-e` 编辑标签 | `-g` ReplayGain | `-x` 导出。扩展名 `.fflx`（1.x 生成的 `.ffx` 文件仍可播放和解码）。
 - 核心为 C99，无第三方依赖，MIT 许可证。
 
 **支持的输入**
-- 容器：RIFF WAVE、RF64、WAVE_FORMAT_EXTENSIBLE。
-- 采样格式：8/16/24/32 位整数 PCM，32 位 IEEE 浮点。
+- 容器：WAV（RIFF、RF64、BW64、WAVE_FORMAT_EXTENSIBLE）、Sony Wave64、AIFF 和 AIFF-C（`NONE`、`twos`、`sowt`、`fl32`）、Apple CAF（`lpcm`），以及无文件头的裸 PCM（`--raw-pcm`）。
+- 采样格式：8/16/24/32 位整数 PCM，32 位 IEEE 浮点；大端、小端均可。
 - 最多 32 声道，采样率不限。
 - NaN、±Inf、非规格化数、-0.0 都能无损保留。
 
@@ -41,20 +41,25 @@ FloatFlux 是一个无损音频编解码器，针对 **32 位浮点 PCM** 优化
 - 只用整数运算。AVX2、SSE2、NEON 和纯标量实现的输出逐位一致。
 
 **可靠性**
-- 每帧有 CRC32，整个数据流有 MD5。
-- **损坏的文件也能解码**：丢失或损坏的帧用等长的静音替代，输出始终保持原长度，并逐段列出损坏的时间范围（[详见下文](#损坏文件的处理)）。
+- 每帧有 CRC32（帧头也在保护范围内），整个数据流有 MD5。
+- **损坏的文件也能解码**：丢失或损坏的帧用等长的静音替代，输出始终保持原长度，并逐段列出损坏的时间范围。每帧都记录了自己的序号，即使没有寻址表也能精确定位损坏位置（[详见下文](#损坏文件的处理)）。
 - `-t` 只校验、不输出文件；`-v` 在编码完成后逐帧解码，并与原始数据比对。
 - 经过 ASan/UBSan 模糊测试，遇到损坏的输入解码器不会崩溃。
 
-**标签**
+**标签、cue 表、ReplayGain**
 - APEv2 标签和图片（正面封面、背面封面等）存放在音频数据之后。修改标签只重写标签本身，不会动到音频数据。
-- 编码时会自动导入 WAV 文件 LIST/INFO 块中的标签，也可以用 `--tag`、`--picture` 指定。
-- `-i` 会显示声道布局、文件大小、编码器版本和压缩级别、寻址表状态、标签和图片。
+- 编码时自动导入源文件里的标签：ID3v2（WAV 的 `id3 ` 块、AIFF 的 `ID3 ` 块，含图片）、RIFF LIST/INFO、AIFF 的 NAME/AUTH/ANNO/(c)、CAF 的 `info` 块。也可以用 `--tag`、`--tag KEY=@文件`、`--picture` 指定。
+- **内嵌 cue 表**（`--cuesheet album.cue`）：整张专辑存成一个文件，foobar2000 中按曲目分开显示。
+- **ReplayGain 2.0**（EBU R128，参考响度 −18 LUFS）：可以在编码时测量（`--replaygain`、`--album`），也可以对已有文件补写（`ffx -g`）。
+- **导出**标签、cue 表、图片到文件（`-x`、`--export-cue`、`--export-pictures`）。
+- `-i` 会显示声道布局、源文件格式、文件大小、编码器版本和压缩级别、寻址表状态、标签和图片。
 
 **易用性**
 - 所有平台（包括 Windows）都支持 UTF-8 文件名和参数。
 - 支持从 stdin 读入、解码到 stdout（用 `-` 表示），可以直接作为 foobar2000 转换器的编码器。
-- foobar2000 组件：播放、采样级精确寻址、编辑标签和封面；遇到损坏的文件也能继续播放。
+- 可以只解码一段（`--skip` / `--until`），也可以转成 WAV（`--wav`）或裸样本（`--raw`）。
+- 方便批量处理：多个输入时用 `-o 目录`，Windows 上支持通配符，保留文件修改时间，`--delete-source` 删除源文件，终端中显示进度。
+- foobar2000 组件：播放、采样级精确寻址、内嵌 cue 表分轨、ReplayGain、编辑标签和封面；遇到损坏的文件也能继续播放。
 - 提供库 API 供其他程序调用：流式编码器和解码器、损坏容错解码、标签读写。
 
 ## 安装
@@ -123,42 +128,77 @@ FloatFlux 是一个无损音频编解码器，针对 **32 位浮点 PCM** 优化
 ## 命令行
 
 ```
-ffx [选项] file.wav ...         编码为 file.ffx
-ffx -d [选项] file.ffx ...      解码为 file.wav
-ffx -t file.ffx ...             完整性校验（CRC + MD5）
-ffx -i file.ffx ...             显示信息和标签
-ffx -e [标签选项] file.ffx ...  原地编辑标签
+ffx [选项] file.wav ...           编码为 file.fflx（也支持 RF64、Wave64、AIFF、AIFF-C、CAF）
+ffx -d [选项] file.fflx ...       解码（还原原始文件，扩展名也还原）
+ffx -t file.fflx ...              完整性校验（CRC + MD5）
+ffx -i file.fflx ...              显示信息和标签
+ffx -e [标签选项] file.fflx ...   原地编辑标签
+ffx -g [--album] file.fflx ...    写入 ReplayGain 2.0 标签
+ffx -x KEY[=FILE] file.fflx       导出标签（不写 FILE 时直接打印）
 
 -0 .. -4   压缩级别：0 快速，1 普通（默认），2 高，3 极高（编码慢），4 疯狂（编码很慢）
--o PATH    输出文件（仅单个输入；与 -d 一起用时 '-' 表示 stdout）
+-o PATH    输出文件；多个输入时为输出目录（与 -d 一起用时 '-' 表示 stdout）
 -j N       线程数（默认全部核心）
 -v         编码后逐帧解码比对
 -y         覆盖已存在的输出文件
 -q         安静模式
+--delete-source       转换成功后删除源文件
+--no-keep-time        不把源文件的修改时间复制到输出文件
+--raw-pcm R,B,C[,E]   无文件头的输入：采样率, 位数（8/16/24/32；f 表示浮点，s/u 表示有/无符号 8 位）,
+                      声道数, le|be。例：--raw-pcm 48000,32f,2
+
+解码选项（-d）：
+--skip POS            从 POS 开始：采样数、秒（"12.5s"）或 [hh:]mm:ss.ss；-POS 表示从结尾往前数
+--until POS           到 POS 结束（+POS 相对 --skip，-POS 从结尾往前数）
+--wav                 即使原文件是 AIFF / CAF / Wave64，也输出 WAV
+--raw                 只输出样本数据（保持原文件的字节序）
+
+ReplayGain：
+--replaygain          编码时测量响度并写入曲目增益
+--album               与 -g 或 --replaygain 一起用：所有文件算作同一张专辑
 
 标签选项（编码和 -e 均可用；APEv2，按顺序执行）：
---tag KEY=VALUE         设置文本标签（值为空表示删除）
---picture FILE          设置正面封面（"Cover Art (Front)"）
---picture KEY=FILE      设置其他图片，如 "Cover Art (Back)=back.jpg"
---remove-tag KEY        删除某个标签或图片
---clear-tags            删除全部标签和图片
---no-wav-tags           不导入 WAV 的 LIST/INFO 标签
+--tag KEY=VALUE       设置文本标签（值为空表示删除）
+--tag KEY=@FILE       从文件读取文本标签（UTF-8、带 BOM 的 UTF-16，否则按系统代码页）
+--cuesheet FILE       内嵌 cue 表（等同于 --tag Cuesheet=@FILE）
+--picture FILE        设置正面封面（"Cover Art (Front)"）
+--picture KEY=FILE    设置其他图片，如 "Cover Art (Back)=back.jpg"
+--remove-tag KEY      删除某个标签或图片
+--clear-tags          删除全部标签和图片
+--no-source-tags      不导入源文件中的标签
+
+导出：
+-x KEY[=FILE]         打印文本标签，或把任意标签/图片保存到 FILE
+--export-cue          把内嵌的 cue 表保存为 NAME.cue
+--export-pictures     把所有图片保存为 NAME.front.jpg、NAME.back.png 等
 ```
 
-输入写 `-` 表示从 stdin 读取，此时必须用 `-o` 指定输出。`ffx -i` 的输出示例：
+输入写 `-` 表示从 stdin 读取，此时必须用 `-o` 指定输出。只解码一段（`--skip` / `--until`）时输出 WAV，加 `--raw` 则输出裸样本。示例：
+
+```sh
+ffx -2 --replaygain --album -o out/ *.wav          # 整张专辑，写入曲目和专辑增益
+ffx --cuesheet album.cue --picture cover.jpg album.wav
+ffx -d --skip 1:30 --until +30s song.fflx -o clip.wav
+ffx --raw-pcm 96000,24,2 capture.pcm               # 无文件头的输入
+```
+
+`ffx -i` 的输出示例：
 
 ```
-song.ffx
+song.fflx
   Audio       : 32-bit float, 2 ch, 48000 Hz
   Duration    : 1:30.027 (4321280 samples)
-  Size        : 15.54 MiB, 47.19% of WAV, 1450 kbps
-  Encoder     : FloatFlux 1.0.0, level 1 (normal)
+  Source      : WAV, little endian; 88 bytes before, 0 bytes after the audio (restored on decode)
+  Size        : 15.54 MiB, 47.19% of the original, 1450 kbps
+  Encoder     : FloatFlux 2.0.0, level 1 (normal), format 2
   Frames      : 17 x 262144 samples (5.46 s), seek table OK
   MD5         : 94f6d405eb9bd744a8c8d695e48aaba5
   Tags (APEv2):
-    Title             : Song
-    Artist            : Someone
-    Cover Art (Front) : cover.jpg, JPEG, 182.4 KiB
+    Title                 : Song
+    Artist                : Someone
+    REPLAYGAIN_TRACK_GAIN : -6.48 dB
+    REPLAYGAIN_TRACK_PEAK : 0.988525
+    Cover Art (Front)     : cover.jpg, JPEG, 182.4 KiB
 ```
 
 ## 损坏文件的处理
@@ -166,13 +206,13 @@ song.ffx
 `ffx -d` 和 `ffx -t` 遇到错误不会立即停下：
 
 ```
-song.ffx: DAMAGED  1 range, 5.461 s replaced with silence
+song.fflx: DAMAGED  1 range, 5.461 s replaced with silence
   0:16.384 - 0:21.845  (5.461 s, samples 786432-1048575)
-song.ffx -> song.wav  written with damaged parts replaced by silence
+song.fflx -> song.wav  written with damaged parts replaced by silence
 ```
 
 - **帧定位**：帧的位置取自带 CRC 保护的寻址表，一帧损坏不会让后面的帧错位。如果只是帧头损坏、音频数据完好，会根据寻址表重建帧头，照常解码。
-- **没有可用的寻址表时**（例如从管道读入，或寻址表本身损坏），会向后搜索下一个 CRC 正确的帧，从那里继续解码。
+- **没有可用的寻址表时**（例如从管道读入，或寻址表本身损坏），会向后搜索下一个 CRC 正确的帧，从那里继续解码。每帧都存有自己的序号（受 CRC 保护），所以静音替代的范围总是准确的。
 - **截断的文件**：缺失的部分用静音补齐到原长度。
 - **退出码**：
   - `-d`：仅当输出逐位正确（MD5 校验通过）时返回 0。
@@ -182,14 +222,17 @@ song.ffx -> song.wav  written with damaged parts replaced by silence
 
 ## 在 foobar2000 中使用
 
-**播放**：装好组件后，可以播放 `.ffx` 文件，支持寻址，也可以编辑标签和封面（APEv2）。浮点音源以 32 位浮点原样输出，没有精度损失。属性窗口会显示编码器版本和压缩级别。
+**播放**：装好组件后，可以播放 `.fflx` 文件（以及 1.x 的 `.ffx`），支持寻址，也可以编辑标签和封面（APEv2）。浮点音源以 32 位浮点原样输出，没有精度损失。属性窗口会显示编码器版本、压缩级别和源文件格式。
+
+- **内嵌 cue 表**会按曲目分开显示，标题取自 cue 表。
+- `ffx` 写入的 **ReplayGain** 标签可直接使用，也可以用 foobar2000 自带的 ReplayGain 扫描器写入。
 
 **转换（编码）**：在 Converter → Output format → Add New 中按下表填写：
 
 | 项目 | 值 |
 |---|---|
 | Encoder | `ffx.exe` 的完整路径 |
-| Extension | `ffx` |
+| Extension | `fflx` |
 | Parameters | `-q -y -1 - -o %d` |
 | Format is | Lossless |
 | Highest BPS mode supported | 32 |
@@ -200,9 +243,10 @@ song.ffx -> song.wav  written with damaged parts replaced by silence
 
 全部 API 都在 `core/ffx.h` 里。可以链接静态库（CMake 目标 `floatflux_static`），也可以使用共享库：Windows 上是 `floatflux.dll`（需定义 `FFX_SHARED`），Linux/macOS 上是 `libfloatflux.so`/`.dylib`（用 `make lib` 生成）。主要接口：
 
-- `ffx_encoder_open / write / finish`：把交错排列的样本写成完整的 `.ffx` 文件；没有原始 WAV 头时会自动生成一个标准 WAV 头。
-- `ffx_decoder_open / read / seek`：解码，支持采样级精确寻址。`ffx_decoder_set_conceal(d, 1)` 开启损坏容错，`ffx_decoder_damage()` 查询被静音替代的部分。
-- `ffx_decoder_read_frame` + `ffx_decode_frame`：逐帧读取原始数据，用于并行解码（`ffx` 命令行就是这样做的）。
+- `ffx_encoder_open / write / finish`：把交错排列的样本写成完整的 `.fflx` 文件；没有原始文件头时会自动生成一个标准 WAV 头；其他源格式用 `ffx_info.container` / `layout` 描述。
+- `ffx_decoder_open / read / seek`：解码，支持采样级精确寻址。`ffx_decoder_set_conceal(d, 1)` 开启损坏容错，`ffx_decoder_damage()` 查询被静音替代的部分。可读取格式 1 和格式 2 的文件。
+- `ffx_decoder_seek_frame` / `ffx_decoder_read_frame` + `ffx_decode_frame`：逐帧读取原始数据，用于并行解码（`ffx` 命令行就是这样做的）。
+- `ffx_wav_header`：为转换输出生成标准 WAV 头。
 - `ffx_tags_*`、`ffx_file_read_tags / ffx_file_write_tags`：读写 APEv2 标签和图片，原地修改；路径使用 UTF-8。
 - 库返回的内存请用 `ffx_free()` 释放。
 
@@ -215,7 +259,7 @@ macOS / Linux：
 ```sh
 make            # 生成 ./ffx
 make lib        # libfloatflux.so / libfloatflux.dylib
-make test       # 往返、寻址、损坏、标签、API 测试
+make test       # 往返、各种格式、寻址、损坏、标签、ReplayGain、API 测试
 ```
 
 Windows（CLI 和 DLL）：
@@ -255,16 +299,19 @@ foobar2000 组件（Visual Studio 2022 及以上，v143 工具集）：
 
 ## 文件格式
 
+格式版本 2（FloatFlux 2.x）：
+
 ```
 文件头   80 字节固定头 + 原始文件中 PCM 数据之前的字节（head wrapper）
-帧       "FXFR" u32 载荷长度, u32 采样帧数, u32 CRC32(载荷), 载荷   （重复）
+帧       "FXFR" u32 载荷长度, u32 采样帧数, u32 帧序号,
+         u32 CRC32(帧头第 4-15 字节 + 载荷), 载荷                        （重复）
 寻址表   "FXSK" u32 数量, u64 帧偏移[数量], u32 CRC32
 尾部     原始文件中 PCM 数据之后的字节（tail wrapper）
 [标签]   可选 APEv2
 ```
 
 固定头为小端序，依次包含：
-- 标识 `"FFLX"`、版本、标志；
+- 标识 `"FFLX"`、版本、标志（是否有 MD5、源文件容器、字节序、8 位是否有符号）；
 - 样本类型、位深、声道数、采样率；
 - 总采样帧数、帧长、声道掩码；
 - MD5；
@@ -280,13 +327,12 @@ foobar2000 组件（Visual Studio 2022 及以上，v143 工具集）：
 
 ## 已知限制
 
-- **输入格式**：
-  - 不支持 64 位浮点 PCM，WavPack 同样不支持。
-  - 只接受 WAV/RF64，不支持 W64、AIFF、CAF。
+- **输入格式**：不支持 64 位浮点 PCM（WavPack 同样不支持），不支持压缩编码的 AIFF-C / CAF，不支持 DSD。
 - **编码模式**：没有混合（hybrid）或有损模式。
+- **格式 2 的文件需要 FloatFlux 2.0 及以上版本**：2.x 能读格式 1（1.x 的 `.ffx`）和格式 2；1.x 读不了格式 2。
 - **foobar2000 中的 32 位整数 PCM**：按 foobar2000 内部的 float 处理，所有解码器都是如此。用 CLI 解码则始终逐字节无损。
 - **解码速度**：FloatFlux 采用后向自适应设计，解码端与编码端的计算量相同，所以单线程解码比 FLAC 这类前向自适应编解码器慢。
-- **无寻址表时的损坏定位**：如果帧头损坏，同时寻址表也用不上（例如从管道读入），下一个完好帧的位置只能根据字节偏移估算。帧大小差异很大时，静音替代的范围可能偏差一帧。
+- **格式 1 文件在无寻址表时的损坏定位**只能根据字节偏移估算，可能偏差一帧。格式 2 的帧带有序号，所以只影响旧文件。
 
 ## 目录
 
@@ -294,7 +340,8 @@ foobar2000 组件（Visual Studio 2022 及以上，v143 工具集）：
 core/            编解码库（C99，无依赖）
 cli/             ffx 命令行
 foo_input_ffx/   foobar2000 输入组件
-tests/           往返/损坏/标签测试（run_tests.py）、seek_test.c、api_test.c
+tests/           往返/格式/损坏/标签/ReplayGain 测试（run_tests.py）、seek_test.c、api_test.c；
+                 data/format1.ffx 是 FloatFlux 1.0.1 生成的文件（向下兼容测试）
 tools/           基准测试、Scoop 清单生成脚本
 bucket/          Scoop 清单（由发布流程写入）
 ```

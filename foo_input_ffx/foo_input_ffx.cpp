@@ -1,9 +1,11 @@
-// foo_input_ffx - FloatFlux (.ffx) decoder for foobar2000
+// foo_input_ffx - FloatFlux (.fflx, and .ffx from 1.x) decoder for foobar2000
 //
 // Plays FloatFlux lossless files (32-bit float and 8/16/24/32-bit integer PCM),
-// supports seeking, APEv2 tags and embedded album art. Damaged files play on:
-// lost frames are replaced with silence and logged to the console.
+// supports seeking, APEv2 tags, ReplayGain, embedded album art and embedded cue
+// sheets (shown as separate tracks). Damaged files play on: lost frames are
+// replaced with silence and logged to the console.
 #include "stdafx.h"
+#include <helpers/cue_parser.h>
 #include "../core/ffx.h"
 
 #include <exception>
@@ -85,6 +87,8 @@ public:
         else if (i->bits >= 32) p_info.info_set("bitspersample_extra", "fixed-point");
         if (i->channel_mask) p_info.info_set_wfx_chanMask(i->channel_mask);
         p_info.info_set("codec", "FloatFlux");
+        static const char *containers[] = { "WAV", "Wave64", "AIFF", "CAF", "raw PCM" };
+        if (i->container >= 0 && i->container <= FFX_CONTAINER_RAW) p_info.info_set("source_format", containers[i->container]);
         p_info.info_set("encoding", "lossless");
         static const char *levels[] = { "fast", "normal", "high", "extra", "insane" };
         pfc::string8 profile = i->sample_type == FFX_TYPE_FLOAT ? "float32" : "PCM";
@@ -154,9 +158,13 @@ public:
             p_chunk.set_data_floatingpoint_ex(m_pcm.data(), samples * 4, i->sample_rate, i->channels, 32,
                                               audio_chunk::flags_autoendian(), m_chan_config);
         } else {
+            // little endian, unsigned 8-bit (what set_data_fixedpoint expects),
+            // whatever the byte layout of the original file
+            ffx_info le = *i;
+            le.layout = 0;
             const size_t bps = ffx_bytes_per_sample(i);
             m_bytes.resize(samples * bps);
-            ffx_pack(i, m_pcm.data(), m_bytes.data(), samples);
+            ffx_pack(&le, m_pcm.data(), m_bytes.data(), samples);
             p_chunk.set_data_fixedpoint(m_bytes.data(), m_bytes.size(), i->sample_rate, i->channels, i->bits, m_chan_config);
         }
         return true;
@@ -185,7 +193,7 @@ public:
     }
     static bool g_is_our_path(const char *p_path, const char *p_extension) {
         (void)p_path;
-        return stricmp_utf8(p_extension, "ffx") == 0;
+        return stricmp_utf8(p_extension, "fflx") == 0 || stricmp_utf8(p_extension, "ffx") == 0;
     }
     static const char *g_get_name() { return kComponentName; }
     static const GUID g_get_guid() {
@@ -251,7 +259,8 @@ private:
     std::vector<uint8_t> m_bytes;
 };
 
-static input_singletrack_factory_t<input_ffx> g_input_ffx_factory;
+// embedded cue sheets ("CUESHEET" tag) become subsongs
+static input_cuesheet_factory_t<input_ffx> g_input_ffx_factory;
 
 // Album art lives in the APEv2 tag ("Cover Art (Front)" etc.), read and written
 // by foobar2000's standard APEv2 helpers.
@@ -259,18 +268,18 @@ static input_singletrack_factory_t<input_ffx> g_input_ffx_factory;
 static const GUID guid_art_extractor = { 0xf9faf7f4, 0xe9ef, 0x48e1, { 0x97, 0x6f, 0x19, 0x6b, 0x52, 0x56, 0xee, 0xa0 } };
 // {0676B5B4-F28B-424B-B58E-9C266F5CF634}
 static const GUID guid_art_editor = { 0x0676b5b4, 0xf28b, 0x424b, { 0xb5, 0x8e, 0x9c, 0x26, 0x6f, 0x5c, 0xf6, 0x34 } };
-FB2K_SERVICE_FACTORY_PARAMS(album_art_extractor_impl_stdtags, "ffx", guid_art_extractor);
-FB2K_SERVICE_FACTORY_PARAMS(album_art_editor_impl_stdtags, "ffx", guid_art_editor);
+FB2K_SERVICE_FACTORY_PARAMS(album_art_extractor_impl_stdtags, "fflx;ffx", guid_art_extractor);
+FB2K_SERVICE_FACTORY_PARAMS(album_art_editor_impl_stdtags, "fflx;ffx", guid_art_editor);
 
 } // namespace
 
-DECLARE_FILE_TYPE("FloatFlux files", "*.FFX");
+DECLARE_FILE_TYPE("FloatFlux files", "*.FFLX;*.FFX");
 
 DECLARE_COMPONENT_VERSION(
     "FloatFlux Decoder", FFX_VERSION_STRING,
     "FloatFlux lossless audio decoder\n"
     "Lossless compression for 32-bit floating point and integer PCM.\n"
-    "Supports seeking, APEv2 tags and album art.\n"
+    "Supports seeking, APEv2 tags, ReplayGain, album art and embedded cue sheets.\n"
     "https://github.com/sliots/FloatFlux\n\n"
     "MIT License");
 

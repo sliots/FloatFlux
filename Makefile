@@ -17,8 +17,8 @@ endif
 
 all: ffx
 
-ffx: cli/ffx_cli.c cli/ffx_threads.h $(CORE) $(HDRS)
-	$(CC) $(CFLAGS) -o $@ cli/ffx_cli.c $(CORE) $(LDLIBS)
+ffx: cli/ffx_cli.c cli/ffx_threads.h cli/ffx_input.h cli/ffx_loudness.h $(CORE) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ cli/ffx_cli.c $(CORE) $(LDLIBS) -lm
 
 # shared library exporting the API in core/ffx.h
 lib: $(SHLIB)

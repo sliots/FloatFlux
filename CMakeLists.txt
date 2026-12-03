@@ -54,7 +54,7 @@ if(MSVC)
   target_compile_definitions(ffx PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
   find_package(Threads REQUIRED)
-  target_link_libraries(ffx PRIVATE Threads::Threads)
+  target_link_libraries(ffx PRIVATE Threads::Threads m)
   target_compile_options(ffx PRIVATE -O2 -Wall -Wextra)
 endif()
 
