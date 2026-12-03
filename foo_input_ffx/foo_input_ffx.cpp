@@ -1,0 +1,221 @@
+// foo_input_ffx - FloatFlux (.ffx) decoder for foobar2000
+//
+// Plays FloatFlux lossless files (32-bit float and 8/16/24/32-bit integer PCM),
+// supports seeking and APEv2 tag reading/writing.
+#include "stdafx.h"
+#include "../core/ffx.h"
+
+#include <exception>
+#include <vector>
+
+namespace {
+
+static const char *kComponentName = "FloatFlux Decoder";
+
+// Bridges foobar2000's file object to the C decoder. Exceptions must not
+// unwind through C frames, so they are captured and rethrown afterwards.
+struct ffx_file_bridge {
+    file::ptr m_file;
+    abort_callback *m_abort = nullptr;
+    std::exception_ptr m_error;
+
+    static size_t read_cb(void *ctx, void *buf, size_t n) {
+        auto *self = static_cast<ffx_file_bridge *>(ctx);
+        try {
+            return self->m_file->read(buf, n, *self->m_abort);
+        } catch (...) {
+            self->m_error = std::current_exception();
+            return (size_t)-1;
+        }
+    }
+    static int seek_cb(void *ctx, uint64_t pos) {
+        auto *self = static_cast<ffx_file_bridge *>(ctx);
+        try {
+            self->m_file->seek(pos, *self->m_abort);
+            return 0;
+        } catch (...) {
+            self->m_error = std::current_exception();
+            return -1;
+        }
+    }
+    void rethrow_pending() {
+        if (m_error) {
+            std::exception_ptr e = m_error;
+            m_error = nullptr;
+            std::rethrow_exception(e);
+        }
+    }
+};
+
+class input_ffx : public input_stubs {
+public:
+    ~input_ffx() { close_decoder(); }
+
+    void open(service_ptr_t<file> p_filehint, const char *p_path, t_input_open_reason p_reason, abort_callback &p_abort) {
+        m_file = p_filehint;
+        input_open_file_helper(m_file, p_path, p_reason, p_abort);
+        m_bridge.m_file = m_file;
+        open_decoder(p_abort);
+    }
+
+    void get_info(file_info &p_info, abort_callback &p_abort) {
+        const ffx_info *i = ffx_decoder_info(m_dec);
+        if (i->total_frames != UINT64_MAX)
+            p_info.set_length(audio_math::samples_to_time(i->total_frames, i->sample_rate));
+        p_info.info_set_int("samplerate", i->sample_rate);
+        p_info.info_set_int("channels", i->channels);
+        p_info.info_set_int("bitspersample", i->bits);
+        if (i->sample_type == FFX_TYPE_FLOAT) p_info.info_set("bitspersample_extra", "floating-point");
+        else if (i->bits >= 32) p_info.info_set("bitspersample_extra", "fixed-point");
+        if (i->channel_mask) p_info.info_set_wfx_chanMask(i->channel_mask);
+        p_info.info_set("codec", "FloatFlux");
+        p_info.info_set("encoding", "lossless");
+        p_info.info_set("codec_profile", i->sample_type == FFX_TYPE_FLOAT ? "float32" : "PCM");
+        if (i->md5_valid) {
+            char hex[33];
+            for (int k = 0; k < 16; k++) {
+                static const char *d = "0123456789abcdef";
+                hex[2 * k] = d[i->md5[k] >> 4];
+                hex[2 * k + 1] = d[i->md5[k] & 15];
+            }
+            hex[32] = 0;
+            p_info.info_set("md5", hex);
+        }
+        // average bitrate from the compressed audio size
+        double br = ffx_decoder_bitrate(m_dec);
+        if (br > 0) p_info.info_set_bitrate((t_int64)(br / 1000.0 + 0.5));
+
+        // trailing APEv2 tags
+        try {
+            tag_processor::read_trailing(m_file, p_info, p_abort);
+        } catch (exception_tag_not_found const &) {
+        }
+    }
+
+    t_filestats2 get_stats2(unsigned f, abort_callback &a) { return m_file->get_stats2_(f, a); }
+    t_filestats get_file_stats(abort_callback &p_abort) { return m_file->get_stats(p_abort); }
+
+    void decode_initialize(unsigned p_flags, abort_callback &p_abort) {
+        (void)p_flags;
+        m_bridge.m_abort = &p_abort;
+        if (m_file->can_seek()) {
+            int r = ffx_decoder_seek(m_dec, 0);
+            check(r);
+        } else {
+            // non-seekable source: restart from scratch
+            m_file->reopen(p_abort);
+            open_decoder(p_abort);
+        }
+        const ffx_info *i = ffx_decoder_info(m_dec);
+        m_chan_config = i->channel_mask ? audio_chunk::g_channel_config_from_wfx(i->channel_mask)
+                                        : audio_chunk::g_guess_channel_config(i->channels);
+    }
+
+    bool decode_run(audio_chunk &p_chunk, abort_callback &p_abort) {
+        m_bridge.m_abort = &p_abort;
+        const ffx_info *i = ffx_decoder_info(m_dec);
+        const uint32_t block = 4096;
+        m_pcm.resize((size_t)block * i->channels);
+        long n = ffx_decoder_read(m_dec, m_pcm.data(), block);
+        check(n);
+        if (n <= 0) return false;
+        const size_t samples = (size_t)n * i->channels;
+        if (i->sample_type == FFX_TYPE_FLOAT) {
+            // the int32 buffer holds native IEEE-754 bit patterns
+            p_chunk.set_data_floatingpoint_ex(m_pcm.data(), samples * 4, i->sample_rate, i->channels, 32,
+                                              audio_chunk::flags_autoendian(), m_chan_config);
+        } else {
+            const size_t bps = ffx_bytes_per_sample(i);
+            m_bytes.resize(samples * bps);
+            ffx_pack(i, m_pcm.data(), m_bytes.data(), samples);
+            p_chunk.set_data_fixedpoint(m_bytes.data(), m_bytes.size(), i->sample_rate, i->channels, i->bits, m_chan_config);
+        }
+        return true;
+    }
+
+    void decode_seek(double p_seconds, abort_callback &p_abort) {
+        m_file->ensure_seekable();
+        m_bridge.m_abort = &p_abort;
+        const ffx_info *i = ffx_decoder_info(m_dec);
+        uint64_t target = audio_math::time_to_samples(p_seconds, i->sample_rate);
+        check(ffx_decoder_seek(m_dec, target));
+    }
+
+    bool decode_can_seek() { return m_file->can_seek(); }
+
+    void retag(const file_info &p_info, abort_callback &p_abort) {
+        // tags live after the codec data; the decoder never reads past its own stream end
+        tag_processor::write_apev2(m_file, p_info, p_abort);
+    }
+
+    void remove_tags(abort_callback &p_abort) { tag_processor::remove_trailing(m_file, p_abort); }
+
+    static bool g_is_our_content_type(const char *p_content_type) {
+        return stricmp_utf8(p_content_type, "audio/x-floatflux") == 0;
+    }
+    static bool g_is_our_path(const char *p_path, const char *p_extension) {
+        (void)p_path;
+        return stricmp_utf8(p_extension, "ffx") == 0;
+    }
+    static const char *g_get_name() { return kComponentName; }
+    static const GUID g_get_guid() {
+        // {6B0F4E35-8E7C-4C1B-9A57-2F3E1D9C4A11}
+        static const GUID guid = { 0x6b0f4e35, 0x8e7c, 0x4c1b, { 0x9a, 0x57, 0x2f, 0x3e, 0x1d, 0x9c, 0x4a, 0x11 } };
+        return guid;
+    }
+
+private:
+    void close_decoder() {
+        if (m_dec) {
+            ffx_decoder_close(m_dec);
+            m_dec = nullptr;
+        }
+    }
+
+    void open_decoder(abort_callback &p_abort) {
+        close_decoder();
+        m_bridge.m_abort = &p_abort;
+        if (m_file->can_seek()) m_file->seek(0, p_abort);
+        ffx_io io;
+        io.ctx = &m_bridge;
+        io.read = &ffx_file_bridge::read_cb;
+        io.seek = m_file->can_seek() ? &ffx_file_bridge::seek_cb : nullptr;
+        int err = 0;
+        m_dec = ffx_decoder_open(&io, &err);
+        m_bridge.rethrow_pending();
+        if (!m_dec) {
+            if (err == FFX_ERR_MEMORY) throw std::bad_alloc();
+            if (err == FFX_ERR_FORMAT) throw exception_io_unsupported_format();
+            pfc::throw_exception_with_message<exception_io_data>(ffx_strerror(err));
+        }
+    }
+
+    void check(long r) {
+        m_bridge.rethrow_pending();
+        if (r < 0) {
+            if (r == FFX_ERR_MEMORY) throw std::bad_alloc();
+            pfc::throw_exception_with_message<exception_io_data>(ffx_strerror((int)r));
+        }
+    }
+
+    service_ptr_t<file> m_file;
+    ffx_file_bridge m_bridge;
+    ffx_decoder *m_dec = nullptr;
+    unsigned m_chan_config = 0;
+    std::vector<int32_t> m_pcm;
+    std::vector<uint8_t> m_bytes;
+};
+
+static input_singletrack_factory_t<input_ffx> g_input_ffx_factory;
+
+} // namespace
+
+DECLARE_FILE_TYPE("FloatFlux files", "*.FFX");
+
+DECLARE_COMPONENT_VERSION(
+    "FloatFlux Decoder", FFX_VERSION_STRING,
+    "FloatFlux lossless audio decoder\n"
+    "Lossless compression for 32-bit floating point and integer PCM.\n"
+    "Supports seeking and APEv2 tags.");
+
+VALIDATE_COMPONENT_FILENAME("foo_input_ffx.dll");

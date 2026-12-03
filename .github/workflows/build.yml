@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  posix:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make
+      - name: Round-trip + seek tests
+        run: make test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build CLI (CMake, x64)
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release
+      - name: Round-trip tests
+        run: python tests/run_tests.py build/Release/ffx.exe
+      - name: Fetch foobar2000 SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://www.foobar2000.org/downloads/SDK-2026-10-01.7z -OutFile sdk.7z
+          7z x sdk.7z -osdk
+      - name: Build foo_input_ffx (x86 + x64)
+        run: |
+          msbuild foo_input_ffx/foo_input_ffx.sln /m /p:Configuration=Release /p:Platform=x86
+          msbuild foo_input_ffx/foo_input_ffx.sln /m /p:Configuration=Release /p:Platform=x64
+      - name: Package .fb2k-component
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pkg/x64 | Out-Null
+          Copy-Item foo_input_ffx/bin/Win32/Release/foo_input_ffx.dll pkg/
+          Copy-Item foo_input_ffx/bin/x64/Release/foo_input_ffx.dll pkg/x64/
+          Compress-Archive -Path pkg/* -DestinationPath foo_input_ffx.zip
+          Move-Item foo_input_ffx.zip foo_input_ffx.fb2k-component
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floatflux-windows
+          path: |
+            build/Release/ffx.exe
+            foo_input_ffx.fb2k-component

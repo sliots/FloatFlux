@@ -1,0 +1,9 @@
+/ffx
+/ffx.exe
+/build/
+/sdk/
+/tests/seek_test
+foo_input_ffx/bin/
+foo_input_ffx/obj/
+foo_input_ffx/.vs/
+*.user
