@@ -51,6 +51,10 @@ static int run_case(const char *dir, const char *name, int type, int bits, int c
     const ffx_info *di = ffx_decoder_info(d);
     int32_t *got = (int32_t *)malloc(sizeof(int32_t) * ((size_t)n + 1) * ch);
     long r, tot = 0;
+    /* the host may use the same file handle in between (foobar2000 reads the
+     * trailing tags after opening); seeking must not rely on a cached position */
+    fseek(f, 0, SEEK_END);
+    if (ffx_decoder_seek(d, 0)) { fprintf(stderr, "%s: seek\n", name); return 1; }
     while ((r = ffx_decoder_read(d, got + (size_t)tot * ch, 777)) > 0) tot += r;
     int bad = r < 0 || tot != (long)n || di->total_frames != n || di->level != level || di->encoder_version != FFX_VERSION_NUM ||
               memcmp(got, pcm, sizeof(int32_t) * (size_t)n * ch);

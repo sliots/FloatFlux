@@ -13,7 +13,7 @@ extern "C" {
 
 #define FFX_VERSION_MAJOR 1
 #define FFX_VERSION_MINOR 0
-#define FFX_VERSION_PATCH 0
+#define FFX_VERSION_PATCH 1
 #define FFX_STR_(x) #x
 #define FFX_STR(x) FFX_STR_(x)
 #define FFX_VERSION_STRING FFX_STR(FFX_VERSION_MAJOR) "." FFX_STR(FFX_VERSION_MINOR) "." FFX_STR(FFX_VERSION_PATCH)
@@ -139,6 +139,9 @@ FFX_API void ffx_encoder_abort(ffx_encoder *e);
 
 typedef struct ffx_decoder ffx_decoder;
 
+/* The decoder assumes it is the only reader of `io` between calls to
+ * ffx_decoder_read(); after other code used the same stream, call
+ * ffx_decoder_seek() (which always repositions it) before reading again. */
 FFX_API ffx_decoder *ffx_decoder_open(const ffx_io *io, int *error);
 FFX_API void ffx_decoder_close(ffx_decoder *d);
 FFX_API const ffx_info *ffx_decoder_info(const ffx_decoder *d);

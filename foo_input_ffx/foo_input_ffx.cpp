@@ -15,15 +15,28 @@ static const char *kComponentName = "FloatFlux Decoder";
 
 // Bridges foobar2000's file object to the C decoder. Exceptions must not
 // unwind through C frames, so they are captured and rethrown afterwards.
+// The file object is shared with other code (tag reading in get_info), so the
+// bridge remembers where the decoder left it and goes back there before reading.
 struct ffx_file_bridge {
     file::ptr m_file;
     abort_callback *m_abort = nullptr;
     std::exception_ptr m_error;
+    bool m_seekable = false;
+    t_filesize m_pos = 0;
+
+    void reset(bool seekable) {
+        m_seekable = seekable;
+        m_pos = 0;
+    }
 
     static size_t read_cb(void *ctx, void *buf, size_t n) {
         auto *self = static_cast<ffx_file_bridge *>(ctx);
         try {
-            return self->m_file->read(buf, n, *self->m_abort);
+            if (self->m_seekable && self->m_file->get_position(*self->m_abort) != self->m_pos)
+                self->m_file->seek(self->m_pos, *self->m_abort);
+            size_t r = self->m_file->read(buf, n, *self->m_abort);
+            self->m_pos += r;
+            return r;
         } catch (...) {
             self->m_error = std::current_exception();
             return (size_t)-1;
@@ -33,6 +46,7 @@ struct ffx_file_bridge {
         auto *self = static_cast<ffx_file_bridge *>(ctx);
         try {
             self->m_file->seek(pos, *self->m_abort);
+            self->m_pos = pos;
             return 0;
         } catch (...) {
             self->m_error = std::current_exception();
@@ -111,16 +125,14 @@ public:
         // Playback conceals damaged frames with silence and keeps going; the
         // integrity verifier gets an error instead.
         m_conceal = (p_flags & input_flag_testing_integrity) == 0;
-        if (m_file->can_seek()) {
-            int r = ffx_decoder_seek(m_dec, 0);
-            check(r);
-        } else {
+        if (!m_file->can_seek()) {
             // non-seekable source: restart from scratch
             m_file->reopen(p_abort);
             open_decoder(p_abort);
         }
         ffx_decoder_set_conceal(m_dec, m_conceal ? 1 : 0);
         ffx_decoder_damage(m_dec, &m_damaged, nullptr);
+        if (m_file->can_seek()) check(ffx_decoder_seek(m_dec, 0));
         const ffx_info *i = ffx_decoder_info(m_dec);
         m_chan_config = i->channel_mask ? audio_chunk::g_channel_config_from_wfx(i->channel_mask)
                                         : audio_chunk::g_guess_channel_config(i->channels);
@@ -194,6 +206,7 @@ private:
         close_decoder();
         m_bridge.m_abort = &p_abort;
         if (m_file->can_seek()) m_file->seek(0, p_abort);
+        m_bridge.reset(m_file->can_seek());
         ffx_io io;
         io.ctx = &m_bridge;
         io.read = &ffx_file_bridge::read_cb;

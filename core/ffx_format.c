@@ -728,7 +728,11 @@ int ffx_decoder_seek(ffx_decoder *d, uint64_t frame) {
     }
     uint64_t idx = frame / i->frame_len;
     d->skip_until = 0;
-    if (!(d->seek && idx < d->nseek)) {
+    if (d->seek && idx < d->nseek) {
+        /* the caller may have moved the shared stream (foobar2000 reads the
+         * trailing tags through the same file object): always seek for real */
+        if (io_seek(d, d->seek[idx])) return FFX_ERR_IO;
+    } else {
         /* no usable seek table: walk frame headers */
         uint64_t off = d->data_start;
         if (io_seek(d, off)) return FFX_ERR_IO;
