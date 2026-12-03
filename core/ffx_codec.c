@@ -801,6 +801,7 @@ static size_t encode_body(const frame_an *a, const ffx_profile *d, uint8_t *out,
     const uint32_t nframes = a->nframes, nblk = a->nblk;
     const int isf = a->isf;
     uint8_t *p = out, *end = out + cap;
+    if (C < 1 || C > FFX_MAX_CHANNELS) return 0;
     if (cap < 64 + (size_t)nblk * C * 2 + 4 * (size_t)C) return 0;
     *p++ = FT_CODED;
     p += put_desc(p, d);

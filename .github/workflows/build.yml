@@ -153,9 +153,10 @@ jobs:
           v=${{ steps.ver.outputs.version }}
           h64=$(sha256sum release/floatflux-$v-win64.zip | cut -d' ' -f1)
           h32=$(sha256sum release/floatflux-$v-win32.zip | cut -d' ' -f1)
+          mkdir -p bucket
           python3 tools/update_scoop.py bucket/floatflux.json "$v" "$h64" "$h32" "${{ github.repository }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bucket/floatflux.json
           git commit -m "scoop: floatflux $v"
-          git push origin HEAD:main
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:main
