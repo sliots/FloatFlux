@@ -1,8 +1,9 @@
 name: build
 
 # Every push / PR: build and test on Linux, macOS and Windows, build the
-# foobar2000 component. A push to main whose FFX_VERSION_STRING (core/ffx.h) has
-# no release yet publishes release v<version> and updates the Scoop manifest.
+# foobar2000 component. A push to main whose version (FFX_VERSION_MAJOR/MINOR/PATCH
+# in core/ffx.h) has no release yet publishes release v<version> and updates the
+# Scoop manifest.
 on:
   push:
     branches: ['**']
@@ -29,15 +30,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build
-        run: make LDLIBS="${{ matrix.ldlibs }}"
+        run: |
+          make LDLIBS="${{ matrix.ldlibs }}"
+          make lib
       - name: Tests (round trip, seek, damage; every SIMD path)
         run: make test
       - name: SIMD paths benchmark
         run: python3 tools/simd_bench.py ./ffx
       - name: Package
         run: |
-          mkdir -p dist
+          mkdir -p dist/sdk
           cp ffx LICENSE README.md README.zh-CN.md dist/
+          cp libfloatflux.* core/ffx.h dist/sdk/
           tar -C dist -czf floatflux-${{ matrix.name }}.tar.gz .
       - uses: actions/upload-artifact@v7
         with:
@@ -56,9 +60,9 @@ jobs:
           cmake -S . -B build32 -A Win32
           cmake --build build32 --config Release
       - name: Tests (x64)
-        run: python tests/run_tests.py build64/Release/ffx.exe
+        run: python tests/run_tests.py build64/Release/ffx.exe "" build64/Release/seek_test.exe build64/Release/api_test.exe
       - name: Tests (x86)
-        run: python tests/run_tests.py build32/Release/ffx.exe
+        run: python tests/run_tests.py build32/Release/ffx.exe "" build32/Release/seek_test.exe build32/Release/api_test.exe
       - name: SIMD paths benchmark (x64)
         run: python tools/simd_bench.py build64/Release/ffx.exe
       - name: Fetch foobar2000 SDK
@@ -78,8 +82,11 @@ jobs:
           Copy-Item foo_input_ffx/bin/x64/Release/foo_input_ffx.dll pkg/x64/
           Compress-Archive -Path pkg/* -DestinationPath foo_input_ffx.zip
           Move-Item foo_input_ffx.zip foo_input_ffx.fb2k-component
+          New-Item -ItemType Directory -Force win64/sdk, win32/sdk | Out-Null
           Copy-Item build64/Release/ffx.exe, LICENSE, README.md, README.zh-CN.md win64/
           Copy-Item build32/Release/ffx.exe, LICENSE, README.md, README.zh-CN.md win32/
+          Copy-Item build64/Release/floatflux.dll, build64/Release/floatflux.lib, core/ffx.h win64/sdk/
+          Copy-Item build32/Release/floatflux.dll, build32/Release/floatflux.lib, core/ffx.h win32/sdk/
           Compress-Archive -Path win64/* -DestinationPath floatflux-win64.zip
           Compress-Archive -Path win32/* -DestinationPath floatflux-win32.zip
       - uses: actions/upload-artifact@v7
@@ -103,7 +110,8 @@ jobs:
       - name: Version
         id: ver
         run: |
-          v=$(sed -n 's/^#define FFX_VERSION_STRING "\(.*\)"/\1/p' core/ffx.h)
+          part() { sed -n "s/^#define FFX_VERSION_$1 \([0-9]*\).*/\1/p" core/ffx.h; }
+          v="$(part MAJOR).$(part MINOR).$(part PATCH)"
           echo "version=$v" >> "$GITHUB_OUTPUT"
           if gh release view "v$v" > /dev/null 2>&1; then
             echo "v$v is already released"; echo "new=false" >> "$GITHUB_OUTPUT"
@@ -132,9 +140,9 @@ jobs:
           | File | Contents |
           |---|---|
           | \`foo_input_ffx-$v.fb2k-component\` | foobar2000 input component (x86 + x64) |
-          | \`floatflux-$v-win64.zip\` / \`win32.zip\` | \`ffx.exe\` command-line tool for Windows |
-          | \`floatflux-$v-linux-x64.tar.gz\` | \`ffx\` for Linux x86-64 (static) |
-          | \`floatflux-$v-macos-arm64.tar.gz\` | \`ffx\` for macOS on Apple silicon |
+          | \`floatflux-$v-win64.zip\` / \`win32.zip\` | \`ffx.exe\` for Windows; \`sdk/\`: \`floatflux.dll\`, import library, \`ffx.h\` |
+          | \`floatflux-$v-linux-x64.tar.gz\` | \`ffx\` for Linux x86-64 (static); \`sdk/\`: \`libfloatflux.so\`, \`ffx.h\` |
+          | \`floatflux-$v-macos-arm64.tar.gz\` | \`ffx\` for macOS on Apple silicon; \`sdk/\`: \`libfloatflux.dylib\`, \`ffx.h\` |
 
           Scoop: \`scoop bucket add floatflux https://github.com/${{ github.repository }}\` then \`scoop install floatflux\`.
           EOF

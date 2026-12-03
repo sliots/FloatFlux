@@ -13,6 +13,7 @@
  *   3. Residual (on the block grid) -> adaptive Golomb parameter, unary part and the
  *      top remainder bit coded with an adaptive binary range coder, rest raw.
  * All arithmetic is integer, so the decoder is bit-exact on every platform. */
+#include "ffx.h"
 #include "ffx_internal.h"
 #include "ffx_tables.h"
 #include <stdlib.h>

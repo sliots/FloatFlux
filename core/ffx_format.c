@@ -12,7 +12,8 @@
  *    8 u8 sample_type  9 u8 bits  10 u16 channels  12 u32 sample_rate
  *   16 u64 total_frames  24 u32 frame_len  28 u32 channel_mask  32 md5[16]
  *   48 u64 seek_offset  56 u64 tail_offset  64 u32 tail_len  68 u32 head_len
- *   72 u32 reserved  76 u32 crc32(bytes 0..75)                             */
+ *   72 u8 level+1 (0 = unknown)  73 u8[3] encoder version major, minor, patch
+ *   76 u32 crc32(bytes 0..75)                                               */
 #include "ffx.h"
 #include "ffx_internal.h"
 #include <stdlib.h>
@@ -23,6 +24,8 @@
 #define FILE_MAGIC  0x584C4646u  /* "FFLX" */
 #define MAX_FRAME_LEN (1u << 22)
 #define MAX_WRAP (64u << 20)
+
+void ffx_free(void *p) { free(p); }
 
 const char *ffx_strerror(int err) {
     switch (err) {
@@ -146,6 +149,10 @@ void ffx_write_header(uint8_t *o, const ffx_info *info, const uint8_t *head, uin
     ffx_wr64(o + 56, tail_offset);
     ffx_wr32(o + 64, tail_len);
     ffx_wr32(o + 68, head_len);
+    if (info->level >= 0 && info->level < 255) o[72] = (uint8_t)(info->level + 1);
+    o[73] = (uint8_t)(info->encoder_version >> 16);
+    o[74] = (uint8_t)(info->encoder_version >> 8);
+    o[75] = (uint8_t)info->encoder_version;
     ffx_wr32(o + 76, ffx_crc32(0, o, 76));
     if (head_len) memcpy(o + FFX_HEADER_FIXED, head, head_len);
 }
@@ -157,6 +164,164 @@ void ffx_write_seek_table(uint8_t *o, const uint64_t *offsets, uint32_t count) {
     ffx_wr32(o + 4, count);
     for (uint32_t i = 0; i < count; i++) ffx_wr64(o + 8 + 8 * (size_t)i, offsets[i]);
     ffx_wr32(o + 8 + 8 * (size_t)count, ffx_crc32(0, o + 8, 8 * (size_t)count));
+}
+
+/* ---- encoder (single-threaded streaming API) ----------------------------- */
+struct ffx_encoder {
+    ffx_out out;
+    ffx_info info;
+    int level, error;
+    uint8_t *head; uint32_t head_len; int synth_head;
+    uint64_t pos;                   /* bytes written */
+    int32_t *pcm; uint32_t fill;    /* pending samples (< frame_len frames) */
+    uint8_t *frame; size_t frame_cap;
+    uint8_t *raw;                   /* WAV bytes for MD5 */
+    uint64_t *offs; size_t noffs, coffs;
+    ffx_md5 md5;
+};
+
+static int out_write(ffx_encoder *e, const void *p, size_t n) {
+    if (e->error) return e->error;
+    if (n && e->out.write(e->out.ctx, p, n) != n) return e->error = FFX_ERR_IO;
+    e->pos += n;
+    return 0;
+}
+
+/* canonical WAV header for streams without an original one */
+static uint32_t wav_header(uint8_t *h, const ffx_info *i, uint64_t data_bytes) {
+    int ext = i->channels > 2 || i->channel_mask || (i->sample_type == FFX_TYPE_INT && i->bits > 16);
+    uint32_t fmt_len = ext ? 40 : 16, align = (uint32_t)i->channels * (uint32_t)i->bits / 8;
+    uint32_t len = 12 + 8 + fmt_len + 8;
+    uint32_t data32 = data_bytes > 0xFFFFFFF0u ? 0xFFFFFFFFu : (uint32_t)data_bytes;
+    uint64_t riff = (uint64_t)len - 8 + data_bytes + (data_bytes & 1);
+    uint16_t tag = i->sample_type == FFX_TYPE_FLOAT ? 3 : 1;
+    memcpy(h, "RIFF", 4); ffx_wr32(h + 4, riff > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)riff); memcpy(h + 8, "WAVE", 4);
+    memcpy(h + 12, "fmt ", 4); ffx_wr32(h + 16, fmt_len);
+    ffx_wr16(h + 20, ext ? 0xFFFE : tag); ffx_wr16(h + 22, (uint32_t)i->channels);
+    ffx_wr32(h + 24, i->sample_rate); ffx_wr32(h + 28, i->sample_rate * align);
+    ffx_wr16(h + 32, align); ffx_wr16(h + 34, (uint32_t)i->bits);
+    uint8_t *p = h + 36;
+    if (ext) {
+        static const uint8_t guid_tail[14] = { 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 };
+        ffx_wr16(p, 22); ffx_wr16(p + 2, (uint32_t)i->bits); ffx_wr32(p + 4, i->channel_mask);
+        ffx_wr16(p + 8, tag); memcpy(p + 10, guid_tail, 14);
+        p += 24;
+    }
+    memcpy(p, "data", 4); ffx_wr32(p + 4, data32);
+    return len;
+}
+
+ffx_encoder *ffx_encoder_open(const ffx_out *out, const ffx_info *info, int level,
+                              const uint8_t *head, uint32_t head_len, int *error) {
+    int err = FFX_ERR_PARAM;
+    ffx_encoder *e = NULL;
+    if (!out || !out->write || !out->seek || !info) goto fail;
+    ffx_info i = *info;
+    if (!i.frame_len) i.frame_len = ffx_default_frame_len(i.sample_rate, i.channels);
+    i.total_frames = UINT64_MAX; i.md5_valid = 0;
+    i.level = level < 0 ? 0 : level > FFX_LEVEL_INSANE ? FFX_LEVEL_INSANE : level;
+    i.encoder_version = FFX_VERSION_NUM;
+    if (!info_valid(&i) || head_len > MAX_WRAP) goto fail;
+    err = FFX_ERR_MEMORY;
+    if (!(e = (ffx_encoder *)calloc(1, sizeof *e))) goto fail;
+    e->out = *out; e->info = i; e->level = i.level;
+    e->synth_head = head == NULL;
+    e->head_len = head ? head_len : 68;
+    e->head = (uint8_t *)malloc(e->head_len ? e->head_len : 1);
+    e->pcm = (int32_t *)malloc(sizeof(int32_t) * (size_t)i.frame_len * i.channels);
+    e->frame_cap = ffx_frame_max_bytes(&i, i.frame_len);
+    e->frame = (uint8_t *)malloc(e->frame_cap);
+    e->raw = (uint8_t *)malloc((size_t)i.frame_len * i.channels * ffx_bytes_per_sample(&i));
+    if (!e->head || !e->pcm || !e->frame || !e->raw) goto fail;
+    if (head) memcpy(e->head, head, head_len);
+    else e->head_len = wav_header(e->head, &i, 0);
+    ffx_md5_init(&e->md5);
+    size_t hs = ffx_header_size(e->head_len);
+    uint8_t *h = (uint8_t *)malloc(hs);
+    if (!h) goto fail;
+    ffx_write_header(h, &e->info, e->head, e->head_len, 0, 0, 0);
+    err = out_write(e, h, hs);
+    free(h);
+    if (err) goto fail;
+    if (error) *error = FFX_OK;
+    return e;
+fail:
+    ffx_encoder_abort(e);
+    if (error) *error = err;
+    return NULL;
+}
+
+static int flush_frame(ffx_encoder *e) {
+    if (!e->fill) return 0;
+    size_t n = ffx_encode_frame(&e->info, e->level, e->pcm, e->fill, e->frame, e->frame_cap);
+    if (!n) return e->error = FFX_ERR_PARAM;   /* out-of-range integer samples */
+    size_t ns = (size_t)e->fill * e->info.channels;
+    ffx_pack(&e->info, e->pcm, e->raw, ns);
+    ffx_md5_update(&e->md5, e->raw, ns * ffx_bytes_per_sample(&e->info));
+    if (e->noffs == e->coffs) {
+        size_t c = e->coffs ? e->coffs * 2 : 256;
+        uint64_t *q = (uint64_t *)realloc(e->offs, c * sizeof(uint64_t));
+        if (!q) return e->error = FFX_ERR_MEMORY;
+        e->offs = q; e->coffs = c;
+    }
+    e->offs[e->noffs++] = e->pos;
+    e->info.total_frames = (e->info.total_frames == UINT64_MAX ? 0 : e->info.total_frames) + e->fill;
+    e->fill = 0;
+    return out_write(e, e->frame, n);
+}
+
+int ffx_encoder_write(ffx_encoder *e, const int32_t *samples, uint32_t nframes) {
+    const int C = e->info.channels;
+    while (nframes && !e->error) {
+        uint32_t k = e->info.frame_len - e->fill;
+        if (k > nframes) k = nframes;
+        memcpy(e->pcm + (size_t)e->fill * C, samples, sizeof(int32_t) * (size_t)k * C);
+        e->fill += k; samples += (size_t)k * C; nframes -= k;
+        if (e->fill == e->info.frame_len) flush_frame(e);
+    }
+    return e->error;
+}
+
+int ffx_encoder_finish(ffx_encoder *e, const uint8_t *tail, uint32_t tail_len, const ffx_tags *tags) {
+    int r = FFX_ERR_PARAM;
+    if (!e) return r;
+    if (tail_len > MAX_WRAP) { ffx_encoder_abort(e); return r; }
+    flush_frame(e);
+    if (e->info.total_frames == UINT64_MAX) e->info.total_frames = 0;
+    uint64_t seek_off = e->pos;
+    size_t stsz = ffx_seek_table_size((uint32_t)e->noffs);
+    uint8_t *st = (uint8_t *)malloc(stsz);
+    if (!st) e->error = FFX_ERR_MEMORY;
+    else { ffx_write_seek_table(st, e->offs, (uint32_t)e->noffs); out_write(e, st, stsz); free(st); }
+    uint64_t tail_off = e->pos;
+    uint8_t pad = 0;
+    uint64_t data_bytes = e->info.total_frames * (uint64_t)e->info.channels * ffx_bytes_per_sample(&e->info);
+    if (e->synth_head && (data_bytes & 1)) { tail = &pad; tail_len = 1; }   /* RIFF word alignment */
+    if (tail_len) out_write(e, tail, tail_len);
+    size_t tn = 0;
+    uint8_t *tb = tags ? ffx_tags_serialize(tags, &tn) : NULL;
+    if (tn) out_write(e, tb, tn);
+    free(tb);
+    e->info.md5_valid = 1;
+    ffx_md5_final(&e->md5, e->info.md5);
+    if (e->synth_head) wav_header(e->head, &e->info, data_bytes);
+    size_t hs = ffx_header_size(e->head_len);
+    uint8_t *h = (uint8_t *)malloc(hs);
+    if (!h) e->error = FFX_ERR_MEMORY;
+    else if (!e->error) {
+        ffx_write_header(h, &e->info, e->head, e->head_len, seek_off, tail_off, tail_len);
+        if (e->out.seek(e->out.ctx, 0) || e->out.write(e->out.ctx, h, hs) != hs) e->error = FFX_ERR_IO;
+    }
+    free(h);
+    r = e->error;
+    ffx_encoder_abort(e);
+    return r;
+}
+
+void ffx_encoder_abort(ffx_encoder *e) {
+    if (!e) return;
+    free(e->head); free(e->pcm); free(e->frame); free(e->raw); free(e->offs);
+    free(e);
 }
 
 /* ---- decoder ------------------------------------------------------------ */
@@ -265,6 +430,8 @@ ffx_decoder *ffx_decoder_open(const ffx_io *io, int *error) {
     i->frame_len = ffx_rd32(h + 24);
     i->channel_mask = ffx_rd32(h + 28);
     memcpy(i->md5, h + 32, 16);
+    i->level = (int)h[72] - 1;
+    i->encoder_version = ((uint32_t)h[73] << 16) | ((uint32_t)h[74] << 8) | h[75];
     d->seek_offset = ffx_rd64(h + 48);
     d->tail_offset = ffx_rd64(h + 56);
     d->tail_len = ffx_rd32(h + 64);

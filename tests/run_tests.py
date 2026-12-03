@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FloatFlux round-trip test suite.
 
-usage: run_tests.py path/to/ffx [workdir] [path/to/seek_test]
+usage: run_tests.py path/to/ffx [workdir] [path/to/seek_test] [path/to/api_test]
 
 Generates WAV files covering edge cases, encodes them at several levels,
 decodes them and checks the restored file is byte-identical."""
@@ -16,6 +16,7 @@ import tempfile
 FFX = os.path.abspath(sys.argv[1])
 WORK = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else tempfile.mkdtemp(prefix="ffx_test_")
 SEEK = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
+API = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else None
 os.makedirs(WORK, exist_ok=True)
 rng = random.Random(1234)
 
@@ -265,6 +266,58 @@ check_damage("seek table (file)", flip(good, seek_off + 12), set(), want_rc=0)
 check_damage("seek table + header (file)", flip(flip(good, seek_off + 12), offs[6] + 1), {6})
 check_damage("truncated (file)", good[:offs[5] + 30], {5, 6, 7})
 check_damage("truncated (pipe)", good[:offs[5] + 30], {5, 6, 7}, pipe=True)
+
+# tags: WAV LIST/INFO import, --tag / --picture, in-place edit, audio untouched
+def check(label, cond, detail=""):
+    global failures
+    if cond:
+        print(f"ok   {label}")
+    else:
+        print(f"FAIL {label} {detail}")
+        failures += 1
+
+
+info_list = chunk(b"LIST", b"INFO" + chunk(b"INAM", "Caf\xe9 Song\0".encode("latin-1")) + chunk(b"IART", "歌手\0".encode()))
+tsrc = os.path.join(WORK, "tagged.wav")
+wav(tsrc, 3, 2, 48000, 32, f32(sine(9000, 2, noise=1e-3)), post=info_list)
+pic = os.path.join(WORK, "cover.png")
+open(pic, "wb").write(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 20)
+tenc = os.path.join(WORK, "tagged.ffx")
+r = run(["-q", "-y", "--tag", "Album=Test Album", "--picture", pic, tsrc, "-o", tenc])
+out = run(["-i", tenc]).stdout.decode("utf-8", "replace")
+check("tags: WAV INFO imported + --tag + --picture", r.returncode == 0 and "Café Song" in out and "歌手" in out and "Test Album" in out and "cover.png, PNG" in out, out)
+size_before = os.path.getsize(tenc)
+r = run(["-q", "-e", "--tag", "Album=", "--tag", "Genre=Ambient", "--remove-tag", "Cover Art (Front)", tenc])
+out = run(["-i", tenc]).stdout.decode("utf-8", "replace")
+check("tags: in-place edit", r.returncode == 0 and "Ambient" in out and "Test Album" not in out and "cover.png" not in out and os.path.getsize(tenc) < size_before, out)
+r = run(["-q", "-e", "--clear-tags", tenc])
+dec = os.path.join(WORK, "tagged.out.wav")
+r2 = run(["-q", "-y", "-d", tenc, "-o", dec])
+check("tags: audio and WAV chunks unchanged after edits", r.returncode == 0 and r2.returncode == 0 and open(dec, "rb").read() == open(tsrc, "rb").read() and "Tags" not in run(["-i", tenc]).stdout.decode())
+
+# non-ASCII file names and arguments (UTF-8 / wide-char paths on Windows)
+usrc = os.path.join(WORK, "テスト_ñ.wav")
+open(usrc, "wb").write(open(tsrc, "rb").read())
+uenc, udec = os.path.join(WORK, "テスト_ñ.ffx"), os.path.join(WORK, "テスト_ñ.out.wav")
+r = run(["-q", "-y", "--tag", "Title=日本語タイトル", usrc])
+r2 = run(["-q", "-y", "-d", uenc, "-o", udec])
+out = run(["-i", uenc]).stdout.decode("utf-8", "replace")
+check("unicode paths and tag arguments", r.returncode == 0 and r2.returncode == 0 and "日本語タイトル" in out and
+      open(udec, "rb").read() == open(usrc, "rb").read(), r.stderr.decode("utf-8", "replace") + out)
+
+# library API: ffx_encoder / ffx_decoder / tag helpers; files must be valid for the CLI
+if API:
+    r = subprocess.run([API, WORK], capture_output=True)
+    print(r.stdout.decode().strip())
+    check("api test", r.returncode == 0, r.stderr.decode())
+    for name in ("api_f32", "api_i24_6ch", "api_i16_mono", "api_i8", "api_empty"):
+        a = os.path.join(WORK, name + ".ffx")
+        w1, a2, w2 = (os.path.join(WORK, name + x) for x in (".wav", ".2.ffx", ".2.wav"))
+        ok = run(["-q", "-t", a]).returncode == 0 and run(["-q", "-y", "-d", a, "-o", w1]).returncode == 0
+        ok = ok and run(["-q", "-y", w1, "-o", a2]).returncode == 0 and run(["-q", "-y", "-d", a2, "-o", w2]).returncode == 0
+        wb = open(w1, "rb").read() if ok else b""
+        ok = ok and wb == open(w2, "rb").read() and wb[:4] == b"RIFF" and struct.unpack_from("<I", wb, 4)[0] == len(wb) - 8
+        check(f"api file {name}: valid WAV, CLI round trip", ok)
 
 print(f"\n{len(cases)} cases, {failures} failures")
 sys.exit(1 if failures else 0)

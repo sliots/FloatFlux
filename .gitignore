@@ -3,6 +3,8 @@
 /build/
 /sdk/
 /tests/seek_test
+/tests/api_test
+/libfloatflux.*
 foo_input_ffx/bin/
 foo_input_ffx/obj/
 foo_input_ffx/.vs/

@@ -12,6 +12,7 @@
 #include <errno.h>
 #include "ffx_threads.h"
 #ifdef _WIN32
+#include <windows.h>
 #include <io.h>
 #include <fcntl.h>
 #define fseeko _fseeki64
@@ -49,9 +50,9 @@ static FILE *open_in(const char *path) {
 #endif
         return stdin;
     }
-    return fopen(path, "rb");
+    return ffx_fopen(path, "rb");
 }
-static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
+static int file_exists(const char *p) { FILE *f = ffx_fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
 /* stdin is always treated as a stream (seeking pipes is undefined on Windows) */
 static int is_seekable(FILE *f) { return f != stdin && fseeko(f, 0, SEEK_CUR) == 0; }
 
@@ -219,7 +220,94 @@ static void *enc_worker(void *p) {
     return NULL;
 }
 
-typedef struct { int level, threads, verify, force, keep_going; uint32_t frame_len; } enc_opts;
+/* ------------------------------------------------------------------ */
+/* Tags                                                                */
+/* ------------------------------------------------------------------ */
+enum { TAG_SET, TAG_PICTURE, TAG_REMOVE, TAG_CLEAR };
+typedef struct { int kind; const char *key, *val; } tag_op;
+
+static const char *base_name(const char *p) {
+    const char *a = strrchr(p, '/'), *b = strrchr(p, '\\');
+    const char *s = a > b ? a : b;
+    return s ? s + 1 : p;
+}
+
+static int read_whole(const char *path, uint8_t **data, size_t *len) {
+    FILE *f = ffx_fopen(path, "rb");
+    if (!f) return -1;
+    bytes b = {0};
+    uint8_t tmp[65536]; size_t r;
+    while ((r = fread(tmp, 1, sizeof tmp, f)) > 0) if (bytes_add(&b, tmp, r) || b.n > (16u << 20)) { free(b.p); fclose(f); return -1; }
+    fclose(f);
+    *data = b.p; *len = b.n;
+    return 0;
+}
+
+static int apply_tag_ops(ffx_tags *t, const tag_op *ops, int n) {
+    for (int i = 0; i < n; i++) {
+        const tag_op *o = &ops[i];
+        if (o->kind == TAG_CLEAR) { while (ffx_tags_count(t)) ffx_tags_remove(t, ffx_tags_key(t, 0)); }
+        else if (o->kind == TAG_REMOVE) ffx_tags_remove(t, o->key);
+        else if (o->kind == TAG_SET) { if (ffx_tags_set(t, o->key, o->val)) { err("invalid tag key '%s'", o->key); return -1; } }
+        else {
+            uint8_t *d = NULL; size_t n2 = 0;
+            if (read_whole(o->val, &d, &n2)) { err("%s: cannot read picture (max 16 MB)", o->val); return -1; }
+            int r = ffx_tags_set_picture(t, o->key, base_name(o->val), d, (uint32_t)n2);
+            free(d);
+            if (r) { err("%s: cannot store picture", o->val); return -1; }
+        }
+    }
+    return 0;
+}
+
+/* RIFF LIST/INFO text -> APEv2 keys */
+static void import_riff_info(ffx_tags *t, const uint8_t *p, size_t n) {
+    static const char *map[][2] = {
+        {"INAM", "Title"}, {"IART", "Artist"}, {"IPRD", "Album"}, {"ICMT", "Comment"}, {"ICRD", "Year"},
+        {"IGNR", "Genre"}, {"ITRK", "Track"}, {"IPRT", "Track"}, {"ICOP", "Copyright"}, {"ICMS", "Commissioned"},
+        {"IENG", "Engineer"}, {"ISRC", "Source"}, {"ISBJ", "Subject"}, {"IKEY", "Keywords"}, {"ICOM", "Composer"},
+    };
+    for (size_t i = 0; i + 12 <= n; i++) {
+        if (memcmp(p + i, "LIST", 4) || memcmp(p + i + 8, "INFO", 4)) continue;
+        size_t end = i + 8 + rd32(p + i + 4);
+        if (end > n) end = n;
+        for (size_t q = i + 12; q + 8 <= end;) {
+            uint32_t sz = rd32(p + q + 4);
+            if (sz > end - q - 8) break;
+            const uint8_t *v = p + q + 8;
+            size_t vl = sz;
+            while (vl && (v[vl - 1] == 0 || v[vl - 1] == ' ')) vl--;
+            for (size_t m = 0; vl && m < sizeof map / sizeof map[0]; m++) {
+                if (memcmp(p + q, map[m][0], 4) || ffx_tags_get(t, map[m][1])) continue;
+                /* keep UTF-8, otherwise treat as Latin-1 */
+                char *u = (char *)malloc(vl * 2 + 1);
+                if (!u) return;
+                size_t k = 0, j = 0;
+                int utf8 = 1;
+                while (j < vl) {
+                    uint8_t c = v[j];
+                    int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+                    if (!len || j + len > vl) { utf8 = 0; break; }
+                    for (int z = 1; z < len; z++) if ((v[j + z] & 0xC0) != 0x80) utf8 = 0;
+                    if (!utf8) break;
+                    j += len;
+                }
+                if (utf8) { memcpy(u, v, vl); k = vl; }
+                else for (j = 0; j < vl; j++) {
+                    if (v[j] < 0x80) u[k++] = (char)v[j];
+                    else { u[k++] = (char)(0xC0 | (v[j] >> 6)); u[k++] = (char)(0x80 | (v[j] & 0x3F)); }
+                }
+                u[k] = 0;
+                ffx_tags_set(t, map[m][1], u);
+                free(u);
+                break;
+            }
+            q += 8 + (size_t)sz + (sz & 1);
+        }
+    }
+}
+
+typedef struct { int level, threads, verify, force, keep_going, no_wav_tags; uint32_t frame_len; const tag_op *ops; int nops; } enc_opts;
 
 /* read up to T frames into jobs; sets *eof after the last (short or empty) frame */
 static int read_batch(wav_in *w, enc_job *jobs, int T, uint32_t frame_len, ffx_md5 *md5, uint64_t *in_bytes, int *eof) {
@@ -246,13 +334,15 @@ static int encode_file(const char *inpath, const char *outpath, const enc_opts *
     wav_in w;
     if (wav_open(&w, fi, e, sizeof e)) { err("%s: %s", inpath, e); if (fi != stdin) fclose(fi); free(w.head.p); return 1; }
     if (!o->force && file_exists(outpath)) { err("%s exists (use -y to overwrite)", outpath); if (fi != stdin) fclose(fi); free(w.head.p); return 1; }
-    FILE *fo = fopen(outpath, "wb");
+    FILE *fo = ffx_fopen(outpath, "wb");
     if (!fo) { err("%s: %s", outpath, strerror(errno)); if (fi != stdin) fclose(fi); free(w.head.p); return 1; }
 
     ffx_info info = w.info;
     info.frame_len = o->frame_len ? o->frame_len : ffx_default_frame_len(info.sample_rate, info.channels);
     info.total_frames = UINT64_MAX;
     info.md5_valid = 0;
+    info.level = o->level;
+    info.encoder_version = FFX_VERSION_NUM;
     uint32_t head_len = (uint32_t)w.head.n;
     size_t hsz = ffx_header_size(head_len);
     uint8_t *hbuf = (uint8_t *)malloc(hsz);
@@ -329,6 +419,18 @@ static int encode_file(const char *inpath, const char *outpath, const enc_opts *
     uint64_t tail_off = pos;
     if (tail.n && write_all(fo, tail.p, tail.n)) { err("%s: write error", outpath); free(tail.p); goto done; }
     pos += tail.n;
+    {   /* APEv2 tag: RIFF INFO from the source, then --tag / --picture */
+        ffx_tags *tg = ffx_tags_new();
+        if (!tg) { err("out of memory"); free(tail.p); goto done; }
+        if (!o->no_wav_tags) { import_riff_info(tg, w.head.p, w.head.n); import_riff_info(tg, tail.p, tail.n); }
+        if (apply_tag_ops(tg, o->ops, o->nops)) { ffx_tags_free(tg); free(tail.p); goto done; }
+        size_t tn = 0;
+        uint8_t *tb = ffx_tags_serialize(tg, &tn);
+        ffx_tags_free(tg);
+        if (tn && write_all(fo, tb, tn)) { err("%s: write error", outpath); free(tb); free(tail.p); goto done; }
+        free(tb);
+        pos += tn;
+    }
     info.total_frames = total;
     info.md5_valid = 1;
     ffx_md5_final(&md5, info.md5);
@@ -345,7 +447,7 @@ static int encode_file(const char *inpath, const char *outpath, const enc_opts *
         o->verify ? "  verified" : "");
     rc = 0;
 done:
-    if (fo) { fclose(fo); remove(outpath); }
+    if (fo) { fclose(fo); ffx_remove(outpath); }
     if (fi && fi != stdin) fclose(fi);
     for (int t = 0; jobs && t < 2 * T; t++) { free(jobs[t].raw); free(jobs[t].pcm); free(jobs[t].chk); free(jobs[t].out); }
     free(jobs); free(offs); free(hbuf); free(w.head.p);
@@ -453,7 +555,7 @@ static int decode_file(const char *inpath, const char *outpath, int threads, int
             fo = stdout;
         } else {
             if (!force && file_exists(outpath)) { err("%s exists (use -y to overwrite)", outpath); goto done; }
-            fo = fopen(outpath, "wb");
+            fo = ffx_fopen(outpath, "wb");
             if (!fo) { err("%s: %s", outpath, strerror(errno)); goto done; }
         }
         if (head_len && write_all(fo, head, head_len)) { err("write error"); goto done; }
@@ -536,7 +638,7 @@ static int decode_file(const char *inpath, const char *outpath, int threads, int
 done:
     if (fo && fo != stdout) {
         if (fclose(fo) && keep) { err("write error"); keep = 0; rc = 1; }
-        if (!keep) remove(outpath);
+        if (!keep) ffx_remove(outpath);
     } else if (fo) fflush(fo);
     for (int t = 0; jobs && t < 2 * T; t++) { free(jobs[t].in); free(jobs[t].pcm); free(jobs[t].raw); }
     free(jobs); free(rg.a);
@@ -545,30 +647,110 @@ done:
     return rc;
 }
 
+static const char *pic_type(const uint8_t *d, uint32_t n) {
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return "JPEG";
+    if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) return "PNG";
+    if (n >= 6 && (!memcmp(d, "GIF87a", 6) || !memcmp(d, "GIF89a", 6))) return "GIF";
+    if (n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) return "WebP";
+    if (n >= 2 && d[0] == 'B' && d[1] == 'M') return "BMP";
+    return "binary";
+}
+
+static void print_size(double b) {
+    if (b >= 1048576.0) printf("%.2f MiB", b / 1048576.0);
+    else if (b >= 1024.0) printf("%.1f KiB", b / 1024.0);
+    else printf("%.0f bytes", b);
+}
+
 static int info_file(const char *inpath) {
+    static const char *spk[] = { "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC", "TFR", "TBL", "TBC", "TBR" };
+    static const char *lvl[] = { "fast", "normal", "high", "extra", "insane" };
     FILE *fi = open_in(inpath);
     if (!fi) { err("%s: %s", inpath, strerror(errno)); return 1; }
     sio s = { fi };
-    ffx_io io = { &s, sio_read, is_seekable(fi) ? sio_seek : NULL };
+    int seekable = is_seekable(fi);
+    ffx_io io = { &s, sio_read, seekable ? sio_seek : NULL };
     int e = 0;
     ffx_decoder *d = ffx_decoder_open(&io, &e);
     if (!d) { err("%s: %s", inpath, ffx_strerror(e)); if (fi != stdin) fclose(fi); return 1; }
     const ffx_info *i = ffx_decoder_info(d);
     uint32_t hl; ffx_decoder_head(d, &hl);
-    double secs = (double)i->total_frames / i->sample_rate;
+    uint64_t toff; uint32_t tl; ffx_decoder_tail_info(d, &toff, &tl);
     int64_t fsize = 0;
-    if (is_seekable(fi)) { fseeko(fi, 0, SEEK_END); fsize = ftello(fi); }
-    double pcm_bytes = (double)i->total_frames * i->channels * (i->bits / 8);
+    if (seekable) { fseeko(fi, 0, SEEK_END); fsize = ftello(fi); }
+    double wav_bytes = (double)i->total_frames * i->channels * (i->bits / 8) + hl + tl;
+    char t[32];
+    fmt_time(t, sizeof t, i->total_frames, i->sample_rate);
     printf("%s\n", inpath);
-    printf("  format       : %s %d-bit, %d ch, %u Hz\n", i->sample_type == FFX_TYPE_FLOAT ? "float" : "int", i->bits, i->channels, i->sample_rate);
-    printf("  length       : %llu samples (%d:%06.3f)\n", (unsigned long long)i->total_frames, (int)(secs / 60), secs - 60 * (int)(secs / 60));
-    printf("  frame length : %u\n", i->frame_len);
-    if (i->channel_mask) printf("  channel mask : 0x%x\n", i->channel_mask);
-    if (fsize) printf("  ratio        : %.2f%%  (%.0f kbps)\n", 100.0 * (double)fsize / (pcm_bytes + hl), secs > 0 ? fsize * 8.0 / secs / 1000 : 0.0);
-    printf("  MD5          : ");
+    printf("  Audio       : %d-bit %s, %d ch", i->bits, i->sample_type == FFX_TYPE_FLOAT ? "float" : "integer", i->channels);
+    if (i->channel_mask) {
+        printf(" (");
+        int first = 1;
+        for (int k = 0; k < 18; k++) if (i->channel_mask & (1u << k)) { printf("%s%s", first ? "" : " ", spk[k]); first = 0; }
+        printf(")");
+    }
+    printf(", %u Hz\n", i->sample_rate);
+    if (i->total_frames != UINT64_MAX) printf("  Duration    : %s (%llu samples)\n", t, (unsigned long long)i->total_frames);
+    else printf("  Duration    : unknown (unfinished file)\n");
+    if (fsize) {
+        printf("  Size        : ");
+        print_size((double)fsize);
+        printf(", %.2f%% of WAV", 100.0 * (double)fsize / wav_bytes);
+        double br = ffx_decoder_bitrate(d);
+        if (br > 0) printf(", %.0f kbps", br / 1000.0);
+        printf("\n");
+    }
+    printf("  Encoder     : ");
+    if (i->encoder_version) printf("FloatFlux %u.%u.%u", (unsigned)(i->encoder_version >> 16), (unsigned)(i->encoder_version >> 8 & 255), (unsigned)(i->encoder_version & 255));
+    else printf("FloatFlux");
+    if (i->level >= 0) printf(", level %d (%s)", i->level, i->level < 5 ? lvl[i->level] : "?");
+    printf("\n");
+    uint64_t nfr = i->total_frames == UINT64_MAX ? 0 : (i->total_frames + i->frame_len - 1) / i->frame_len;
+    printf("  Frames      : %llu x %u samples (%.2f s)", (unsigned long long)nfr, i->frame_len, (double)i->frame_len / i->sample_rate);
+    if (seekable) printf(", seek table %s", ffx_decoder_seek_table_damaged(d) ? "DAMAGED" : "OK");
+    printf("\n");
+    if (hl || tl) printf("  WAV chunks  : %u bytes before, %u bytes after the audio (restored on decode)\n", hl, tl);
+    printf("  MD5         : ");
     if (i->md5_valid) { for (int k = 0; k < 16; k++) printf("%02x", i->md5[k]); printf("\n"); } else printf("(none)\n");
+    if (seekable) {
+        ffx_tags *tg = NULL;
+        int r = ffx_tags_read(&io, ffx_decoder_stream_end(d), (uint64_t)fsize, &tg, NULL);
+        if (r < 0) printf("  Tags        : damaged APEv2 tag\n");
+        else if (r > 0 && ffx_tags_count(tg)) {
+            printf("  Tags (APEv2):\n");
+            int w = 10;
+            for (int k = 0; k < ffx_tags_count(tg); k++) { int l = (int)strlen(ffx_tags_key(tg, k)); if (l > w && l <= 24) w = l; }
+            for (int k = 0; k < ffx_tags_count(tg); k++) {
+                uint32_t n; int bin;
+                const uint8_t *v = ffx_tags_value(tg, k, &n, &bin);
+                printf("    %-*s : ", w, ffx_tags_key(tg, k));
+                if (!bin) {
+                    for (uint32_t z = 0; z < n; z++) { if (v[z]) putchar(v[z]); else printf(" / "); }
+                    printf("\n");
+                } else {
+                    const char *fn = NULL; uint32_t pn = 0;
+                    const uint8_t *pd = ffx_tags_get_picture(tg, ffx_tags_key(tg, k), &fn, &pn);
+                    if (pd) { printf("%s%s%s, ", fn && *fn ? fn : "", fn && *fn ? ", " : "", pic_type(pd, pn)); print_size(pn); printf("\n"); }
+                    else { printf("binary, "); print_size(n); printf("\n"); }
+                }
+            }
+        }
+        ffx_tags_free(tg);
+    }
     ffx_decoder_close(d);
     if (fi != stdin) fclose(fi);
+    return 0;
+}
+
+static int edit_file(const char *path, const tag_op *ops, int nops) {
+    ffx_tags *t = NULL;
+    int r = ffx_file_read_tags(path, &t);
+    if (r < 0) { err("%s: %s", path, ffx_strerror(r)); return 1; }
+    if (apply_tag_ops(t, ops, nops)) { ffx_tags_free(t); return 1; }
+    r = ffx_file_write_tags(path, t);
+    if (r < 0) { err("%s: cannot write tags (%s)", path, ffx_strerror(r)); ffx_tags_free(t); return 1; }
+    msg("%s: tags updated (%d item%s)\n", path, ffx_tags_count(t), ffx_tags_count(t) == 1 ? "" : "s");
+    ffx_tags_free(t);
     return 0;
 }
 
@@ -579,7 +761,8 @@ static void usage(void) {
         "usage: ffx [options] file.wav ...        encode to file.ffx\n"
         "       ffx -d [options] file.ffx ...     decode to file.wav\n"
         "       ffx -t file.ffx ...               test integrity (CRC + MD5)\n"
-        "       ffx -i file.ffx ...               show stream info\n\n"
+        "       ffx -i file.ffx ...               show stream info and tags\n"
+        "       ffx -e [tag options] file.ffx ... edit tags in place\n\n"
         "options:\n"
         "  -0 .. -4       compression level: 0 fast, 1 normal (default), 2 high,\n"
         "                 3 extra (slow encode), 4 insane (very slow encode)\n"
@@ -588,8 +771,16 @@ static void usage(void) {
         "  -v             verify: decode every frame after encoding and compare\n"
         "  -y             overwrite existing output files\n"
         "  -q             quiet\n"
-        "  --frame N      samples per frame (advanced)\n"
-        "input '-' reads from stdin (requires -o).\n", FFX_VERSION_STRING);
+        "  --frame N      samples per frame (advanced)\n\n"
+        "tags (encode and -e; APEv2, applied in order):\n"
+        "  --tag KEY=VALUE           set a text tag (empty value removes it)\n"
+        "  --picture FILE            set the front cover (\"Cover Art (Front)\")\n"
+        "  --picture KEY=FILE        set another picture, e.g. \"Cover Art (Back)=back.jpg\"\n"
+        "  --remove-tag KEY          remove a tag or picture\n"
+        "  --clear-tags              remove all tags and pictures\n"
+        "  --no-wav-tags             do not import the WAV file's LIST/INFO tags\n\n"
+        "damaged files: -d and -t keep going; lost parts are replaced with silence and\n"
+        "listed by time. input '-' reads from stdin (requires -o).\n", FFX_VERSION_STRING);
 }
 
 static char *replace_ext(const char *path, const char *ext) {
@@ -603,19 +794,35 @@ static char *replace_ext(const char *path, const char *ext) {
     return o;
 }
 
-int main(int argc, char **argv) {
-    enum { ENC, DEC, TEST, INFO } mode = ENC;
-    enc_opts o = { FFX_LEVEL_DEFAULT, 0, 0, 0, 0, 0 };
+static int ffx_main(int argc, char **argv) {
+    enum { ENC, DEC, TEST, INFO, EDIT } mode = ENC;
+    enc_opts o;
+    memset(&o, 0, sizeof o);
+    o.level = FFX_LEVEL_DEFAULT;
     const char *outpath = NULL;
     const char **files = (const char **)calloc((size_t)argc, sizeof(char *));
-    int nfiles = 0;
-    if (!files) return 1;
+    tag_op *ops = (tag_op *)calloc((size_t)argc, sizeof(tag_op));
+    int nfiles = 0, nops = 0;
+    if (!files || !ops) return 1;
     for (int a = 1; a < argc; a++) {
         const char *s = argv[a];
         if (s[0] == '-' && s[1]) {
             if (!strcmp(s, "-d")) mode = DEC;
             else if (!strcmp(s, "-t")) mode = TEST;
             else if (!strcmp(s, "-i")) mode = INFO;
+            else if (!strcmp(s, "-e")) mode = EDIT;
+            else if ((!strcmp(s, "--tag") || !strcmp(s, "--picture")) && a + 1 < argc) {
+                int pic = s[2] == 'p';
+                char *kv = argv[++a], *eq = strchr(kv, '=');
+                if (!pic && !eq) { err("--tag needs KEY=VALUE"); return 2; }
+                tag_op *t = &ops[nops++];
+                t->kind = pic ? TAG_PICTURE : TAG_SET;
+                if (eq) { *eq = 0; t->key = kv; t->val = eq + 1; }
+                else { t->key = NULL; t->val = kv; }
+            }
+            else if (!strcmp(s, "--remove-tag") && a + 1 < argc) { ops[nops].kind = TAG_REMOVE; ops[nops++].key = argv[++a]; }
+            else if (!strcmp(s, "--clear-tags")) ops[nops++].kind = TAG_CLEAR;
+            else if (!strcmp(s, "--no-wav-tags")) o.no_wav_tags = 1;
             else if (s[1] >= '0' && s[1] <= '4' && !s[2]) o.level = s[1] - '0';
             else if (!strcmp(s, "-o") && a + 1 < argc) outpath = argv[++a];
             else if (!strcmp(s, "-j") && a + 1 < argc) o.threads = atoi(argv[++a]);
@@ -630,6 +837,8 @@ int main(int argc, char **argv) {
         } else files[nfiles++] = s;
     }
     if (!nfiles) { usage(); return 2; }
+    o.ops = ops; o.nops = nops;
+    if (mode == EDIT && !nops) { err("-e needs --tag, --picture, --remove-tag or --clear-tags"); return 2; }
     if (outpath && nfiles > 1) { err("-o requires a single input"); return 2; }
     if (o.threads <= 0) o.threads = ffx_cpu_count();
     if (o.threads > 64) o.threads = 64;
@@ -644,9 +853,28 @@ int main(int argc, char **argv) {
         case DEC: def = outpath ? NULL : replace_ext(in, ".wav"); fails += decode_file(in, outpath ? outpath : def, o.threads, 0, o.force); break;
         case TEST: fails += decode_file(in, NULL, o.threads, 1, 0); break;
         case INFO: fails += info_file(in); break;
+        case EDIT: fails += edit_file(in, ops, nops); break;
         }
         free(def);
     }
-    free(files);
+    free(files); free(ops);
     return fails ? 1 : 0;
 }
+
+#ifdef _WIN32
+/* UTF-8 arguments and console output, whatever the ANSI code page */
+int wmain(int argc, wchar_t **wargv) {
+    SetConsoleOutputCP(CP_UTF8);
+    char **argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
+    if (!argv) return 1;
+    for (int k = 0; k < argc; k++) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, NULL, 0, NULL, NULL);
+        argv[k] = (char *)malloc(n > 0 ? (size_t)n : 1);
+        if (!argv[k]) return 1;
+        if (n <= 0 || !WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, argv[k], n, NULL, NULL)) argv[k][0] = 0;
+    }
+    return ffx_main(argc, argv);
+}
+#else
+int main(int argc, char **argv) { return ffx_main(argc, argv); }
+#endif

@@ -1,7 +1,8 @@
 // foo_input_ffx - FloatFlux (.ffx) decoder for foobar2000
 //
 // Plays FloatFlux lossless files (32-bit float and 8/16/24/32-bit integer PCM),
-// supports seeking and APEv2 tag reading/writing.
+// supports seeking, APEv2 tags and embedded album art. Damaged files play on:
+// lost frames are replaced with silence and logged to the console.
 #include "stdafx.h"
 #include "../core/ffx.h"
 
@@ -71,7 +72,16 @@ public:
         if (i->channel_mask) p_info.info_set_wfx_chanMask(i->channel_mask);
         p_info.info_set("codec", "FloatFlux");
         p_info.info_set("encoding", "lossless");
-        p_info.info_set("codec_profile", i->sample_type == FFX_TYPE_FLOAT ? "float32" : "PCM");
+        static const char *levels[] = { "fast", "normal", "high", "extra", "insane" };
+        pfc::string8 profile = i->sample_type == FFX_TYPE_FLOAT ? "float32" : "PCM";
+        if (i->level >= 0 && i->level < 5) profile << ", level " << i->level << " (" << levels[i->level] << ")";
+        p_info.info_set("codec_profile", profile);
+        if (i->encoder_version) {
+            pfc::string8 tool;
+            tool << "FloatFlux " << (unsigned)(i->encoder_version >> 16) << "." << (unsigned)((i->encoder_version >> 8) & 255) << "."
+                 << (unsigned)(i->encoder_version & 255);
+            p_info.info_set("tool", tool);
+        }
         if (i->md5_valid) {
             char hex[33];
             for (int k = 0; k < 16; k++) {
@@ -230,6 +240,15 @@ private:
 
 static input_singletrack_factory_t<input_ffx> g_input_ffx_factory;
 
+// Album art lives in the APEv2 tag ("Cover Art (Front)" etc.), read and written
+// by foobar2000's standard APEv2 helpers.
+// {F9FAF7F4-E9EF-48E1-976F-196B5256EEA0}
+static const GUID guid_art_extractor = { 0xf9faf7f4, 0xe9ef, 0x48e1, { 0x97, 0x6f, 0x19, 0x6b, 0x52, 0x56, 0xee, 0xa0 } };
+// {0676B5B4-F28B-424B-B58E-9C266F5CF634}
+static const GUID guid_art_editor = { 0x0676b5b4, 0xf28b, 0x424b, { 0xb5, 0x8e, 0x9c, 0x26, 0x6f, 0x5c, 0xf6, 0x34 } };
+FB2K_SERVICE_FACTORY_PARAMS(album_art_extractor_impl_stdtags, "ffx", guid_art_extractor);
+FB2K_SERVICE_FACTORY_PARAMS(album_art_editor_impl_stdtags, "ffx", guid_art_editor);
+
 } // namespace
 
 DECLARE_FILE_TYPE("FloatFlux files", "*.FFX");
@@ -238,6 +257,8 @@ DECLARE_COMPONENT_VERSION(
     "FloatFlux Decoder", FFX_VERSION_STRING,
     "FloatFlux lossless audio decoder\n"
     "Lossless compression for 32-bit floating point and integer PCM.\n"
-    "Supports seeking and APEv2 tags.");
+    "Supports seeking, APEv2 tags and album art.\n"
+    "https://github.com/sliots/FloatFlux\n\n"
+    "MIT License");
 
 VALIDATE_COMPONENT_FILENAME("foo_input_ffx.dll");
